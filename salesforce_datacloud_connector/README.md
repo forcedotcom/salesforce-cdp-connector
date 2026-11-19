@@ -281,6 +281,11 @@ cursor.execute(
 )
 ```
 
+A Python `None` binds as SQL `NULL` and compares correctly against a column of any type
+(`WHERE id = :id`, `IS NOT DISTINCT FROM :id`). It is sent with type `varchar`, so in arithmetic
+or in an `IN` / `ANY` list over a non-text column, cast it yourself: `x + :v::bigint`,
+`d IN (:v::date)`. Lists bind as arrays and need elements of one kind.
+
 ### Pandas integration
 
 ```python
