@@ -483,6 +483,50 @@ def test_missing_access_token_in_exchange_response():
 
 
 @responses.activate
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        (
+            {"error": "access_denied", "error_description": "dataspace not found"},
+            "dataspace 'nope_ds': access_denied: dataspace not found",
+        ),
+        ({"error": "access_denied"}, "dataspace 'nope_ds': access_denied"),
+    ],
+)
+def test_error_body_on_http_200_is_surfaced(body, expected):
+    """An OAuth error returned with HTTP 200 is reported instead of a missing access_token."""
+    responses.add(
+        responses.POST,
+        "https://test.salesforce.com/services/oauth2/token",
+        json={
+            "access_token": "core_token",
+            "expires_in": 7200,
+            "instance_url": "https://myorg.my.salesforce.com",
+        },
+        status=200,
+    )
+    responses.add(
+        responses.POST,
+        "https://myorg.my.salesforce.com/services/a360/token",
+        json=body,
+        status=200,
+    )
+
+    with patch("jwt.encode", return_value="mock_jwt"):
+        jwt_auth = JWTAuthenticator(
+            login_url="https://test.salesforce.com",
+            client_id="test_client_id",
+            username="test@example.com",
+            jwt_private_key=TEST_RSA_PRIVATE_KEY_PEM,
+        )
+        exchanger = DataCloudTokenExchanger(core_authenticator=jwt_auth, dataspace="nope_ds")
+
+        with pytest.raises(OperationalError, match=expected) as exc_info:
+            exchanger.get_cdp_token()
+    assert "No access_token" not in str(exc_info.value)
+
+
+@responses.activate
 def test_dataspace_included_in_exchange_request():
     """Test that dataspace is passed to the CDP token exchange endpoint if set."""
     # Mock core token fetch
