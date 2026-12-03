@@ -33,6 +33,26 @@ _ARROW_MEDIA_TYPE = "application/vnd.apache.arrow.stream"
 _GENERIC_SQLSTATE = "HY000"
 
 
+def build_user_agent(caller_user_agent: Optional[str] = None) -> str:
+    """
+    Build the User-Agent header value.
+
+    Format: "salesforce-cdp-connector/{version}", optionally followed by a
+    space and the caller-supplied user_agent (e.g. "my-app/1.0"), matching
+    the JDBC driver's "salesforce-datacloud-jdbc/{version}" convention. The
+    product token is the literal driver name (stable across the PyPI
+    rename), not the package name.
+    """
+    # Local import avoids a circular import: the package __init__ imports
+    # this module (via connection.py) while defining __version__.
+    from .. import __version__
+
+    user_agent = f"salesforce-cdp-connector/{__version__}"
+    if caller_user_agent and caller_user_agent.strip():
+        user_agent = f"{user_agent} {caller_user_agent.strip()}"
+    return user_agent
+
+
 class DataCloudQueryClient:
     """
     Client for interacting with Salesforce Data Cloud Query API.
@@ -91,23 +111,7 @@ class DataCloudQueryClient:
         self._base_url = f"{self.tenant_endpoint}/api/v3/query"
 
     def _build_user_agent(self) -> str:
-        """
-        Build the User-Agent header value.
-
-        Format: "salesforce-cdp-connector/{version}", optionally followed by a
-        space and the caller-supplied user_agent (e.g. "my-app/1.0"), matching
-        the JDBC driver's "salesforce-datacloud-jdbc/{version}" convention. The
-        product token is the literal driver name (stable across the PyPI
-        rename), not the package name.
-        """
-        # Local import avoids a circular import: the package __init__ imports
-        # this module (via connection.py) while defining __version__.
-        from .. import __version__
-
-        user_agent = f"salesforce-cdp-connector/{__version__}"
-        if self.user_agent and self.user_agent.strip():
-            user_agent = f"{user_agent} {self.user_agent.strip()}"
-        return user_agent
+        return build_user_agent(self.user_agent)
 
     def _get_headers(self, accept: str = _JSON_MEDIA_TYPE) -> Dict[str, str]:
         """Get headers for v3 API requests.
