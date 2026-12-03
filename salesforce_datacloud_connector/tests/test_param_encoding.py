@@ -1,6 +1,7 @@
 """No-network tests for Query v3 parameter encoding."""
 
 import json
+import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
@@ -129,4 +130,10 @@ def test_decimal_array_that_needs_more_than_38_digits_is_rejected():
 @pytest.mark.parametrize("value", [[1, 2.5], [True, 1], [date(2026, 1, 2), datetime(2026, 1, 2)], [1, 2**63]])
 def test_arrays_of_different_kinds_are_rejected(value):
     with pytest.raises(ProgrammingError, match="mixed element types"):
+        encode_parameter(value)
+
+
+@pytest.mark.parametrize("value", [{"a": 1}, {1, 2}, uuid.UUID(int=1), timedelta(days=1), object()])
+def test_unsupported_types_are_rejected_before_any_request(value):
+    with pytest.raises(ProgrammingError, match="Cannot bind parameter of type"):
         encode_parameter(value)
