@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0](https://github.com/forcedotcom/salesforce-cdp-connector/compare/salesforce-datacloud-connector-2.0.0...salesforce-datacloud-connector-3.0.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* passing output_format to connect(), Connection or DataCloudQueryClient now raises TypeError. Drop the argument; Arrow was already the default. json columns come back as the raw JSON text.
+
+### Bug Fixes
+
+* add missing PEP 249 cursor methods callproc, setinputsizes and setoutputsize ([#96](https://github.com/forcedotcom/salesforce-cdp-connector/issues/96)) ([4b6faad](https://github.com/forcedotcom/salesforce-cdp-connector/commit/4b6faad5a4b6fc1afb48acad84254a899a6dbb8e))
+* encode query parameters the way Query v3 expects ([#89](https://github.com/forcedotcom/salesforce-cdp-connector/issues/89)) ([e50a972](https://github.com/forcedotcom/salesforce-cdp-connector/commit/e50a972d7cef09e1d367e3b02c6e5ecbbac7d9db))
+* raise default request timeout to 5 minutes and never retry the query POST ([#78](https://github.com/forcedotcom/salesforce-cdp-connector/issues/78)) ([898214e](https://github.com/forcedotcom/salesforce-cdp-connector/commit/898214ee22a8214603c017b5c998e5af178f748e))
+* reset cursor state on every execute and let cancel() work before the query id is known ([#91](https://github.com/forcedotcom/salesforce-cdp-connector/issues/91)) ([206f4c1](https://github.com/forcedotcom/salesforce-cdp-connector/commit/206f4c1e8c5d7b9def400f00a17375a6afe35803))
+* return Decimal for numeric columns with scale 0 ([#87](https://github.com/forcedotcom/salesforce-cdp-connector/issues/87)) ([2b0344a](https://github.com/forcedotcom/salesforce-cdp-connector/commit/2b0344a2dade8ac4420f52f63b91e813498dbd0c))
+* skip strings, comments and dollar quotes when rewriting named parameters ([#90](https://github.com/forcedotcom/salesforce-cdp-connector/issues/90)) ([9366464](https://github.com/forcedotcom/salesforce-cdp-connector/commit/93664640f3b158c9d13e368e5cc5e4f343112ed2))
+* stop silently truncating query results at 1,000,000 rows ([#77](https://github.com/forcedotcom/salesforce-cdp-connector/issues/77)) ([6cbf272](https://github.com/forcedotcom/salesforce-cdp-connector/commit/6cbf272e901c5573391cade818ed51653e47a5ac))
+* support array columns in query results ([#86](https://github.com/forcedotcom/salesforce-cdp-connector/issues/86)) ([36a5eb1](https://github.com/forcedotcom/salesforce-cdp-connector/commit/36a5eb1fedbcbca19c30f8213b266290fd329194))
+* surface the server error message and SQLSTATE from the error response ([#79](https://github.com/forcedotcom/salesforce-cdp-connector/issues/79)) ([f995c6c](https://github.com/forcedotcom/salesforce-cdp-connector/commit/f995c6c8358c428c8e1df3e95e058e2ce35fe445))
+
+
+### Code Refactoring
+
+* remove the JSON output format and keep Arrow only ([#88](https://github.com/forcedotcom/salesforce-cdp-connector/issues/88)) ([da41e00](https://github.com/forcedotcom/salesforce-cdp-connector/commit/da41e006cefafdf3512ec087ff91997e0808a634))
+
 ## 2.0.0b2 — Beta release
 
 Note: `2.0.0` was published to PyPI prematurely and has been yanked. These
