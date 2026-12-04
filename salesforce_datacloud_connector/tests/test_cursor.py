@@ -607,6 +607,39 @@ def test_cursor_iteration():
     assert rows[1] == ("Bob",)
 
 
+def test_callproc_raises_not_supported():
+    """callproc is optional in DB-API 2.0; stored procedures are unsupported."""
+    cursor = Cursor(create_mock_client())
+
+    with pytest.raises(NotSupportedError):
+        cursor.callproc("my_proc", [1, 2])
+    with pytest.raises(NotSupportedError):
+        cursor.callproc("my_proc")
+
+
+def test_setinputsizes_and_setoutputsize_are_noops():
+    """The DB-API sizing hooks exist and do nothing."""
+    cursor = Cursor(create_mock_client())
+
+    assert cursor.setinputsizes([]) is None
+    assert cursor.setinputsizes([None, 10]) is None
+    assert cursor.setoutputsize(100) is None
+    assert cursor.setoutputsize(100, 0) is None
+
+
+def test_callproc_and_sizing_hooks_raise_when_closed():
+    """Like the other cursor methods, they raise InterfaceError once closed."""
+    cursor = Cursor(create_mock_client())
+    cursor.close()
+
+    with pytest.raises(InterfaceError):
+        cursor.callproc("my_proc")
+    with pytest.raises(InterfaceError):
+        cursor.setinputsizes([])
+    with pytest.raises(InterfaceError):
+        cursor.setoutputsize(100)
+
+
 def test_close_cursor():
     """Test closing a cursor."""
     client = create_mock_client()

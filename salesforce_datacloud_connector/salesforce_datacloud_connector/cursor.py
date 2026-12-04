@@ -284,6 +284,43 @@ class Cursor:
         for parameters in seq_of_parameters:
             self.execute(operation, parameters)
 
+    def callproc(self, procname: str, parameters: Optional[Any] = None):
+        """
+        Call a stored procedure (DB-API 2.0, optional).
+
+        Data Cloud has no stored procedures, so this always raises.
+
+        Args:
+            procname: Name of the stored procedure
+            parameters: Procedure parameters (unused)
+
+        Raises:
+            NotSupportedError: Always
+            InterfaceError: If cursor is closed
+        """
+        self._check_closed()
+        raise NotSupportedError("Stored procedures are not supported.")
+
+    def setinputsizes(self, sizes: Any) -> None:
+        """
+        DB-API 2.0 hook to pre-declare parameter sizes. This driver does not
+        need them, so the call is accepted and ignored.
+
+        Raises:
+            InterfaceError: If cursor is closed
+        """
+        self._check_closed()
+
+    def setoutputsize(self, size: int, column: Optional[int] = None) -> None:
+        """
+        DB-API 2.0 hook to set a column buffer size. This driver does not
+        need it, so the call is accepted and ignored.
+
+        Raises:
+            InterfaceError: If cursor is closed
+        """
+        self._check_closed()
+
     def fetchone(self) -> Optional[Tuple[Any, ...]]:
         """
         Fetch the next row from the result set.
