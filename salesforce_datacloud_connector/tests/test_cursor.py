@@ -436,6 +436,50 @@ def test_execute_passes_settings_to_client():
     client.execute_query.assert_called_once_with("SELECT 1", None, settings={"time_zone": "UTC"})
 
 
+@pytest.mark.parametrize("operation", [None, 1, b"SELECT 1", ["SELECT 1"]])
+def test_execute_rejects_non_string_sql(operation):
+    """A non-string query raises ProgrammingError and never reaches the server."""
+    client = create_mock_client()
+    cursor = Cursor(client)
+
+    with pytest.raises(ProgrammingError, match="SQL must be a string"):
+        cursor.execute(operation)
+
+    client.execute_query.assert_not_called()
+
+
+def test_execute_non_string_sql_clears_previous_result():
+    """A rejected non-string execute() leaves no readable previous result."""
+    client = create_mock_client()
+    cursor = Cursor(client)
+    client.execute_query.return_value = QueryResponse(
+        data=[["Alice"]],
+        metadata=[ColumnMetadata(name="name", type="Varchar")],
+        returned_rows=1,
+        status=QueryStatus(
+            query_id="q1", completion_status="ResultsProduced", progress=1.0, row_count=1, chunk_count=1
+        ),
+    )
+    cursor.execute("SELECT name FROM users")
+
+    with pytest.raises(ProgrammingError):
+        cursor.execute(None)
+
+    assert cursor.description is None
+    assert cursor.rowcount == -1
+    with pytest.raises(InterfaceError):
+        cursor.fetchone()
+
+
+def test_executemany_rejects_non_string_sql():
+    """executemany goes through execute(), so it gets the same check."""
+    client = create_mock_client()
+    cursor = Cursor(client)
+
+    with pytest.raises(ProgrammingError):
+        cursor.executemany(None, [{"a": 1}])
+
+
 def test_execute_unsupported_operations():
     """Test that DML/DDL operations raise NotSupportedError."""
     client = create_mock_client()

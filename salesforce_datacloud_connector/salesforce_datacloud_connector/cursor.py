@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .api.client import DataCloudQueryClient
 from .api.models import ColumnMetadata, QueryStatus
-from .exceptions import DataError, Error, InterfaceError, NotSupportedError, OperationalError
+from .exceptions import DataError, Error, InterfaceError, NotSupportedError, OperationalError, ProgrammingError
 from .types import build_description_tuple, convert_datacloud_value
 
 
@@ -189,7 +189,7 @@ class Cursor:
             Self (allows chaining)
 
         Raises:
-            ProgrammingError: For SQL syntax errors
+            ProgrammingError: For SQL syntax errors, or if operation is not a string
             NotSupportedError: For unsupported operations (DML/DDL in V1)
             InterfaceError: If cursor is closed
         """
@@ -198,6 +198,11 @@ class Cursor:
         # Reset before anything can fail, so a rejected or failed execute()
         # leaves no readable result and an async result is fetched from offset 0.
         self._reset_result()
+
+        # A non-string query (None, int, bytes, ...) is a caller error, like a blank
+        # query, and must not escape as AttributeError/TypeError from .strip() below.
+        if not isinstance(operation, str):
+            raise ProgrammingError(f"SQL must be a string, got {type(operation).__name__}")
 
         # Check for unsupported operations (V1 is read-only)
         operation_upper = operation.strip().upper()
