@@ -324,11 +324,9 @@ class TestGetTableMetadataPg:
         with pytest.raises(ProgrammingError) as exc_info:
             get_table_metadata_pg(cursor, table_name="shared", dataspace="default")
 
-        message = str(exc_info.value)
-        assert "Multiple tables named 'shared'" in message
-        assert "public.shared" in message
-        assert "other.shared" in message
-        assert "specify a schema" in message
+        assert str(exc_info.value) == (
+            "Multiple tables named 'shared' found: public.shared, other.shared. Please specify a schema parameter."
+        )
 
     def test_get_table_metadata_pg_ambiguous_name_is_not_interface_error(self):
         """Regression: this used to be raised as InterfaceError."""
