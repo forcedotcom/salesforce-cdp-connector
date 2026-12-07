@@ -737,3 +737,21 @@ def test_core_token_not_in_error_when_exchange_connection_fails():
         with pytest.raises(OperationalError) as ei:
             DataCloudTokenExchanger(auth).get_cdp_token()
     assert "SECRET_CORE_TOKEN" not in str(ei.value)
+
+
+@responses.activate
+def test_invalid_scope_error_names_missing_scope_and_relogin():
+    """invalid_scope from the exchange names cdp_query_api and how to re-login."""
+    responses.add(
+        responses.POST,
+        "https://org.my.salesforce.com/services/a360/token",
+        json={"error": "invalid_scope", "error_description": "the requested scope is not allowed"},
+        status=400,
+    )
+    auth = Mock()
+    auth.get_oauth_token.return_value = "core_token"
+    auth.get_instance_url.return_value = "https://org.my.salesforce.com"
+
+    with pytest.raises(OperationalError, match="invalid_scope.*cdp_query_api.*sf org login web") as exc_info:
+        DataCloudTokenExchanger(auth).get_cdp_token()
+    assert exc_info.value.http_status == 400
