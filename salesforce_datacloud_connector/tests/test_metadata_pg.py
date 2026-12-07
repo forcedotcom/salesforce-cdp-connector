@@ -299,6 +299,48 @@ class TestGetTableMetadataPg:
         assert result.name == "Account"
         assert len(result.fields) == 1
 
+    @staticmethod
+    def _two_schema_cursor():
+        """Cursor whose catalog has the same table name in two schemas."""
+        cursor = Mock()
+        cursor.description = [
+            ("schema_name", None),
+            ("table_name", None),
+            ("table_type", None),
+            ("remarks", None),
+        ]
+        table_rows = [("public", "shared", "TABLE", None), ("other", "shared", "TABLE", None)]
+        column_rows = [
+            ("public", "shared", "Id", 1, "character varying(18)", False, None, None),
+            ("other", "shared", "Id", 1, "character varying(18)", False, None, None),
+        ]
+        cursor.fetchall.side_effect = [table_rows, column_rows]
+        return cursor
+
+    def test_get_table_metadata_pg_ambiguous_name_raises_programming_error(self):
+        """The same table in two schemas, with no schema given, is a ProgrammingError naming both."""
+        cursor = self._two_schema_cursor()
+
+        with pytest.raises(ProgrammingError) as exc_info:
+            get_table_metadata_pg(cursor, table_name="shared", dataspace="default")
+
+        message = str(exc_info.value)
+        assert "Multiple tables named 'shared'" in message
+        assert "public.shared" in message
+        assert "other.shared" in message
+        assert "specify a schema" in message
+
+    def test_get_table_metadata_pg_ambiguous_name_is_not_interface_error(self):
+        """Regression: this used to be raised as InterfaceError."""
+        from salesforce_datacloud_connector.exceptions import InterfaceError
+
+        cursor = self._two_schema_cursor()
+
+        with pytest.raises(Exception) as exc_info:
+            get_table_metadata_pg(cursor, table_name="shared", dataspace="default")
+
+        assert not isinstance(exc_info.value, InterfaceError)
+
     @pytest.mark.parametrize("name", ["Account%", "Acc_unt", "%"])
     def test_get_table_metadata_pg_does_not_treat_wildcards_as_patterns(self, name):
         """A name containing % or _ must be matched literally, not as a LIKE pattern."""
