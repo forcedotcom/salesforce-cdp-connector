@@ -15,7 +15,7 @@ from tests._arrow_fixtures import build_arrow_ipc_bytes
 from tests._keys import TEST_RSA_PRIVATE_KEY_PEM
 from salesforce_datacloud_connector.connection import Connection
 from salesforce_datacloud_connector.cursor import Cursor
-from salesforce_datacloud_connector.exceptions import InterfaceError
+from salesforce_datacloud_connector.exceptions import InterfaceError, ProgrammingError
 
 
 def create_mock_token_provider():
@@ -545,4 +545,33 @@ def test_closed_cursors_are_not_kept_alive_by_the_connection():
     conn.cursor()
     gc.collect()
     assert len(conn._cursors) == 0
+    conn.close()
+
+
+def test_get_table_metadata_conflicting_schema_raises():
+    """A dotted name and a different schema= must not silently pick the dotted schema."""
+    conn = Connection(create_mock_token_provider())
+    with patch("salesforce_datacloud_connector._metadata_pg.get_table_metadata_pg") as lookup:
+        with pytest.raises(ProgrammingError, match="Conflicting schemas"):
+            conn.get_table_metadata("public.commerce_account__dll", schema="nosuch")
+    lookup.assert_not_called()
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "table_name, schema, expected_schema, expected_table",
+    [
+        ("public.commerce_account__dll", "public", "public", "commerce_account__dll"),
+        ("public.commerce_account__dll", None, "public", "commerce_account__dll"),
+        ("commerce_account__dll", "public", "public", "commerce_account__dll"),
+        ("commerce_account__dll", None, None, "commerce_account__dll"),
+    ],
+)
+def test_get_table_metadata_schema_resolution(table_name, schema, expected_schema, expected_table):
+    """Non-conflicting combinations of a dotted name and schema= still resolve as before."""
+    conn = Connection(create_mock_token_provider())
+    with patch("salesforce_datacloud_connector._metadata_pg.get_table_metadata_pg") as lookup:
+        conn.get_table_metadata(table_name, schema=schema)
+    assert lookup.call_args.kwargs["schema"] == expected_schema
+    assert lookup.call_args.kwargs["table_name"] == expected_table
     conn.close()
