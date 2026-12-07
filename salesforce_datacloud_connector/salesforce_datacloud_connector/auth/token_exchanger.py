@@ -184,6 +184,12 @@ class DataCloudTokenExchanger:
         tenant_endpoint = token_data.get("instance_url")
 
         if not access_token:
+            # The endpoint can answer HTTP 200 with an OAuth error body (e.g. an invalid dataspace)
+            error = token_data.get("error")
+            if error:
+                description = token_data.get("error_description")
+                detail = f"{error}: {description}" if description else str(error)
+                raise OperationalError(f"CDP token exchange failed for dataspace {self._dataspace!r}: {detail}")
             raise OperationalError("No access_token in CDP token exchange response")
 
         if not expires_in:
