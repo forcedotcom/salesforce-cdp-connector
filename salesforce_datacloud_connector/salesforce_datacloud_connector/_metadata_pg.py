@@ -155,6 +155,10 @@ def get_table_metadata_pg(
 
     Returns:
         DataCloudTable object or None if not found.
+
+    Raises:
+        ProgrammingError: If schema is None and the name matches tables in more
+            than one schema (the message names every matching schema).
     """
     if not table_name:
         raise ValueError("table_name is required")
@@ -175,10 +179,8 @@ def get_table_metadata_pg(
     if len(tables) > 1:
         # Multiple matches - if no schema specified, this is ambiguous
         if schema is None:
-            from .exceptions import InterfaceError
-
             table_list = ", ".join([f"{t.category}.{t.name}" for t in tables])
-            raise InterfaceError(
+            raise ProgrammingError(
                 f"Multiple tables named '{table_name}' found: {table_list}. Please specify a schema parameter."
             )
 
