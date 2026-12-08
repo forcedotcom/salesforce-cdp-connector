@@ -483,6 +483,50 @@ def test_missing_access_token_in_exchange_response():
 
 
 @responses.activate
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        (
+            {"error": "access_denied", "error_description": "dataspace not found"},
+            "dataspace 'nope_ds': access_denied: dataspace not found",
+        ),
+        ({"error": "access_denied"}, "dataspace 'nope_ds': access_denied"),
+    ],
+)
+def test_error_body_on_http_200_is_surfaced(body, expected):
+    """An OAuth error returned with HTTP 200 is reported instead of a missing access_token."""
+    responses.add(
+        responses.POST,
+        "https://test.salesforce.com/services/oauth2/token",
+        json={
+            "access_token": "core_token",
+            "expires_in": 7200,
+            "instance_url": "https://myorg.my.salesforce.com",
+        },
+        status=200,
+    )
+    responses.add(
+        responses.POST,
+        "https://myorg.my.salesforce.com/services/a360/token",
+        json=body,
+        status=200,
+    )
+
+    with patch("jwt.encode", return_value="mock_jwt"):
+        jwt_auth = JWTAuthenticator(
+            login_url="https://test.salesforce.com",
+            client_id="test_client_id",
+            username="test@example.com",
+            jwt_private_key=TEST_RSA_PRIVATE_KEY_PEM,
+        )
+        exchanger = DataCloudTokenExchanger(core_authenticator=jwt_auth, dataspace="nope_ds")
+
+        with pytest.raises(OperationalError, match=expected) as exc_info:
+            exchanger.get_cdp_token()
+    assert "No access_token" not in str(exc_info.value)
+
+
+@responses.activate
 def test_dataspace_included_in_exchange_request():
     """Test that dataspace is passed to the CDP token exchange endpoint if set."""
     # Mock core token fetch
@@ -737,3 +781,21 @@ def test_core_token_not_in_error_when_exchange_connection_fails():
         with pytest.raises(OperationalError) as ei:
             DataCloudTokenExchanger(auth).get_cdp_token()
     assert "SECRET_CORE_TOKEN" not in str(ei.value)
+
+
+@responses.activate
+def test_invalid_scope_error_names_missing_scope_and_relogin():
+    """invalid_scope from the exchange names cdp_query_api and how to re-login."""
+    responses.add(
+        responses.POST,
+        "https://org.my.salesforce.com/services/a360/token",
+        json={"error": "invalid_scope", "error_description": "the requested scope is not allowed"},
+        status=400,
+    )
+    auth = Mock()
+    auth.get_oauth_token.return_value = "core_token"
+    auth.get_instance_url.return_value = "https://org.my.salesforce.com"
+
+    with pytest.raises(OperationalError, match="invalid_scope.*cdp_query_api.*sf org login web") as exc_info:
+        DataCloudTokenExchanger(auth).get_cdp_token()
+    assert exc_info.value.http_status == 400
