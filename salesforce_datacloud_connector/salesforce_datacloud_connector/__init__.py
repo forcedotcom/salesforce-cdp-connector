@@ -59,6 +59,7 @@ from .metadata import DataCloudTable, Field
 from .api.models import QueryStatus
 
 # Import connection
+from .api.client import build_user_agent
 from .connection import Connection
 
 # Import authenticators
@@ -177,6 +178,8 @@ def connect(
     """
     # One Session (and one timeout) shared by the OAuth, token-exchange and query calls.
     http = HttpOptions(timeout=timeout)
+    # Token requests identify the driver the same way query requests do.
+    http.session.headers["User-Agent"] = build_user_agent(user_agent)
 
     # A pre-minted CDP token needs no authenticator or token exchange.
     if auth_type == "cdp_token":

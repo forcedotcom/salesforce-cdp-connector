@@ -160,19 +160,36 @@ class DataCloudTokenExchanger:
         # Add dataspace if configured
         params = {"dataspace": self._dataspace} if self._dataspace else None
 
-        token_data = post_with_retry(
-            exchange_url,
-            description="CDP token exchange failed",
-            retry=self._retry,
-            data=data,
-            params=params,
-            http=self._http,
-        )
+        try:
+            token_data = post_with_retry(
+                exchange_url,
+                description="CDP token exchange failed",
+                retry=self._retry,
+                data=data,
+                params=params,
+                http=self._http,
+            )
+        except OperationalError as e:
+            if "invalid_scope" in str(e):
+                raise OperationalError(
+                    f"{e}. The core token lacks the cdp_query_api scope. "
+                    "For auth_type='sf_cli', re-login with "
+                    "`sf org login web --scopes 'cdp_query_api api refresh_token'`; "
+                    "otherwise grant cdp_query_api to the connected app.",
+                    e.http_status,
+                ) from e
+            raise
         access_token = token_data.get("access_token")
         expires_in = token_data.get("expires_in")
         tenant_endpoint = token_data.get("instance_url")
 
         if not access_token:
+            # The endpoint can answer HTTP 200 with an OAuth error body (e.g. an invalid dataspace)
+            error = token_data.get("error")
+            if error:
+                description = token_data.get("error_description")
+                detail = f"{error}: {description}" if description else str(error)
+                raise OperationalError(f"CDP token exchange failed for dataspace {self._dataspace!r}: {detail}")
             raise OperationalError("No access_token in CDP token exchange response")
 
         if not expires_in:

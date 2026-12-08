@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
+import responses
 
 import salesforce_datacloud_connector as sfdc
 from tests._arrow_fixtures import build_arrow_ipc_bytes
@@ -354,6 +355,40 @@ def test_connect_wires_user_agent():
         assert conn._client.user_agent == "my-app/1.0"
 
         conn.close()
+
+
+@pytest.mark.parametrize(
+    "user_agent, expected_suffix",
+    [(None, ""), ("my-app/1.0", " my-app/1.0")],
+)
+@responses.activate
+def test_connect_sends_user_agent_on_token_requests(user_agent, expected_suffix):
+    """The OAuth and token-exchange requests carry the same User-Agent as
+    query requests, including the caller's user_agent."""
+    import salesforce_datacloud_connector as sfdc
+    from salesforce_datacloud_connector import __version__
+
+    responses.post(
+        "https://login.salesforce.com/services/oauth2/token",
+        json={"access_token": "core", "instance_url": "https://org.my.salesforce.com", "expires_in": 7200},
+    )
+    responses.post(
+        "https://org.my.salesforce.com/services/a360/token",
+        json={"access_token": "cdp", "instance_url": "tenant.c360a.salesforce.com", "expires_in": 7200},
+    )
+
+    conn = sfdc.connect(
+        login_url="https://login.salesforce.com",
+        auth_type="client_credentials",
+        client_id="id",
+        client_secret="secret",
+        user_agent=user_agent,
+    )
+    conn.close()
+
+    assert len(responses.calls) == 2
+    for call in responses.calls:
+        assert call.request.headers["User-Agent"] == f"salesforce-cdp-connector/{__version__}{expected_suffix}"
 
 
 def test_connect_passes_query_settings():
