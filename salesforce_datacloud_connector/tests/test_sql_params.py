@@ -118,3 +118,41 @@ def test_lexing_cases_checked_against_hyper(sql, params, expected_sql, bound):
     new_sql, entries = bind(sql, params)
     assert new_sql == expected_sql
     assert len(entries) == bound
+
+
+@pytest.mark.parametrize(
+    "sql, params, expected_sql, expected_values",
+    [
+        ("WHERE a IN (:ids)", {"ids": [1, 2, 3]}, "WHERE a IN (?, ?, ?)", ["1", "2", "3"]),
+        ("WHERE a IN (:ids)", {"ids": (1, 2)}, "WHERE a IN (?, ?)", ["1", "2"]),
+        ("WHERE a in ( :ids )", {"ids": ["x"]}, "WHERE a in ( ? )", ["x"]),
+        ("WHERE a NOT IN (:ids)", {"ids": [1, 2]}, "WHERE a NOT IN (?, ?)", ["1", "2"]),
+        ("WHERE a IN (:ids) OR b IN (:ids)", {"ids": [1, 2]}, "WHERE a IN (?, ?) OR b IN (?, ?)", ["1", "2", "1", "2"]),
+        ("WHERE x = :x AND a IN (:ids)", {"x": 0, "ids": [1, 2]}, "WHERE x = ? AND a IN (?, ?)", ["0", "1", "2"]),
+        ("WHERE a IN (:ids)", {"ids": [1, None]}, "WHERE a IN (?, ?)", ["1", None]),
+        # A scalar is untouched.
+        ("WHERE a IN (:v)", {"v": 1}, "WHERE a IN (?)", ["1"]),
+        # Not the only item of an IN list, or not an IN list: the list stays one array value.
+        ("WHERE a IN (:ids, 5)", {"ids": [1, 2]}, "WHERE a IN (?, 5)", ["[1, 2]"]),
+        ("WHERE a = ANY(:ids)", {"ids": [1, 2]}, "WHERE a = ANY(?)", ["[1, 2]"]),
+        ("SELECT :ids", {"ids": [1, 2]}, "SELECT ?", ["[1, 2]"]),
+        ("WHERE a JOIN (:ids)", {"ids": [1, 2]}, "WHERE a JOIN (?)", ["[1, 2]"]),
+        # Inside a string literal nothing is rewritten.
+        ("WHERE s = 'IN (:ids)' AND a IN (:ids)", {"ids": [1]}, "WHERE s = 'IN (:ids)' AND a IN (?)", ["1"]),
+    ],
+)
+def test_in_list_expansion(sql, params, expected_sql, expected_values):
+    new_sql, entries = bind(sql, params)
+    assert new_sql == expected_sql
+    assert [e["value"] for e in entries] == expected_values
+
+
+@pytest.mark.parametrize("empty", [[], ()])
+def test_in_list_empty_is_rejected(empty):
+    with pytest.raises(ProgrammingError, match="empty list"):
+        bind("WHERE a IN (:ids)", {"ids": empty})
+
+
+def test_empty_list_outside_in_still_binds_as_array():
+    _, entries = bind("WHERE a = ANY(:ids)", {"ids": []})
+    assert entries[0]["type"] == "array"

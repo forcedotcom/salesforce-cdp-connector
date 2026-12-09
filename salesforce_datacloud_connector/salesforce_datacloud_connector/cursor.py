@@ -180,7 +180,10 @@ class Cursor:
             operation: SQL query string. May contain :name placeholders
                 (paramstyle="named"); these are rewritten to v3 positional
                 parameters before the request is sent.
-            parameters: Named parameters dict (e.g., {"param": "value"})
+            parameters: Named parameters dict (e.g., {"param": "value"}). A list
+                or tuple bound as the only item of ``IN (:ids)`` expands to one
+                placeholder per element; elsewhere it binds as one array value
+                (``= ANY(:ids)``). An empty list in ``IN (...)`` is rejected.
             settings: Per-call query settings (e.g. {"time_zone": "UTC"}),
                 merged over the connection-level defaults; per-call wins on
                 collision

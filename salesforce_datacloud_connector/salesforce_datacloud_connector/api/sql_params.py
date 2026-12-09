@@ -6,14 +6,21 @@ strings (including E'...' strings with backslash escapes), double-quoted
 identifiers, -- line comments, /* */ block comments and $tag$...$tag$
 dollar-quoted text, so ':name' inside any of those is left alone. A "::"
 cast is never a placeholder either.
+
+A list or tuple bound to the only item of an IN (...) list expands to one "?"
+per element, so ``IN (:ids)`` works as it does in other DB-API drivers.
 """
 
 import re
-from typing import Callable, Iterable, List, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
+
+from ..exceptions import ProgrammingError
 
 # A name is word characters, optionally joined by hyphens (":my-name").
 _NAME_RE = re.compile(r"\w+(?:-\w+)*")
 _DOLLAR_TAG_RE = re.compile(r"\$(?:[^\W\d]\w*)?\$")
+_IN_OPEN_RE = re.compile(r"\bIN\s*\(\s*$", re.IGNORECASE)
+_CLOSE_RE = re.compile(r"\s*\)")
 
 
 def _skip_quoted(sql: str, i: int, quote: str, backslash: bool) -> int:
@@ -40,7 +47,11 @@ def _skip_block_comment(sql: str, i: int) -> int:
     return len(sql) if end == -1 else end + 2
 
 
-def rewrite_named_parameters(sql: str, resolve: Callable[[str, List[str]], str]) -> Tuple[str, List[str], bool]:
+def rewrite_named_parameters(
+    sql: str,
+    resolve: Callable[[str, List[str]], str],
+    list_len: Callable[[str], Optional[int]] = lambda name: None,
+) -> Tuple[str, List[Tuple[str, Optional[int]]], bool]:
     """
     Replace every :name placeholder in SQL code with "?".
 
@@ -48,13 +59,17 @@ def rewrite_named_parameters(sql: str, resolve: Callable[[str, List[str]], str])
         sql: Query text
         resolve: Called with the scanned name and the other candidate names
             (shorter hyphen prefixes, longest first); returns the name to use.
+        list_len: Returns the length of the list or tuple bound to a name, else None.
+            A list-valued name that is the only item of ``IN (...)`` becomes one
+            "?" per element; elsewhere it stays a single "?" (an array value).
 
     Returns:
-        (sql_with_qmarks, names_in_order_of_appearance, has_qmark) where
-        has_qmark says whether the SQL code already contains a "?" placeholder.
+        (sql_with_qmarks, [(name, element_index_or_None)] in order of appearance,
+        has_qmark) where has_qmark says whether the SQL code already contains a
+        "?" placeholder.
     """
     out: List[str] = []
-    names: List[str] = []
+    names: List[Tuple[str, Optional[int]]] = []
     has_qmark = False
     n = len(sql)
     i = 0
@@ -79,11 +94,18 @@ def rewrite_named_parameters(sql: str, resolve: Callable[[str, List[str]], str])
         elif c == ":" and not (i > 0 and (sql[i - 1] == ":" or _is_word(sql, i - 1))):
             match = _NAME_RE.match(sql, i + 1)
             if match and not sql.startswith(":", i + 1):
-                name = match.group(0)
-                names.append(resolve(name, _hyphen_prefixes(name)))
-                out.append("?")
+                name = resolve(match.group(0), _hyphen_prefixes(match.group(0)))
                 # resolve() may have chosen a shorter name; only consume what it used.
-                j = i + 1 + len(names[-1])
+                j = i + 1 + len(name)
+                count = list_len(name)
+                if count is not None and _IN_OPEN_RE.search("".join(out)) and _CLOSE_RE.match(sql, j):
+                    if not count:
+                        raise ProgrammingError(f"Cannot bind an empty list to ':{name}' in IN (...)")
+                    out.append(", ".join("?" * count))
+                    names.extend((name, k) for k in range(count))
+                else:
+                    out.append("?")
+                    names.append((name, None))
                 i = j
                 continue
             j = i + 1

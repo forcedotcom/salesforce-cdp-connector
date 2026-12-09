@@ -344,7 +344,11 @@ class DataCloudQueryClient:
         def _resolve(name: str, shorter: List[str]) -> str:
             return pick_name(name, shorter, params)
 
-        new_sql, names, has_qmark = rewrite_named_parameters(sql, _resolve)
+        def _list_len(name: str) -> Optional[int]:
+            value = params.get(name)
+            return len(value) if isinstance(value, (list, tuple)) else None
+
+        new_sql, names, has_qmark = rewrite_named_parameters(sql, _resolve, _list_len)
 
         if names and has_qmark:
             raise ProgrammingError(
@@ -363,11 +367,11 @@ class DataCloudQueryClient:
             return sql, []
 
         sql_params: List[Dict[str, Any]] = []
-        for name in names:
+        for name, index in names:
             if name not in params:
                 hint = " (write ':a - 1' with spaces for subtraction)" if "-" in name else ""
                 raise ProgrammingError(f"No value supplied for named parameter ':{name}'{hint}")
-            sql_params.append(self._param_entry(params[name]))
+            sql_params.append(self._param_entry(params[name] if index is None else params[name][index]))
         return new_sql, sql_params
 
     def _merge_settings(self, settings: Optional[Dict[str, str]]) -> Dict[str, str]:
