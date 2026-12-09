@@ -9,7 +9,7 @@ from typing import Dict, List, Optional
 
 from .api.client import DataCloudQueryClient
 from .cursor import Cursor
-from .exceptions import InterfaceError
+from .exceptions import InterfaceError, ProgrammingError
 from .http_options import HttpOptions
 from .metadata import DataCloudTable
 
@@ -185,13 +185,16 @@ class Connection:
                         qualified ("public.Account")
             schema: Schema name. If provided, searches only that schema.
                     If None and table_name is unqualified, searches all user schemas.
+                    If table_name is qualified, schema must be omitted or match
+                    the qualifier.
 
         Returns:
             DataCloudTable object with full column metadata, or None if table not found.
 
         Raises:
             InterfaceError: If connection is closed
-            ProgrammingError: If multiple tables match an unqualified name
+            ProgrammingError: If multiple tables match an unqualified name, or if
+                              table_name is qualified with a schema different from schema
             OperationalError: For network failures
         """
         self._check_closed()
@@ -201,6 +204,11 @@ class Connection:
         parsed_table = table_name
         if "." in table_name:
             parts = table_name.split(".", 1)
+            if schema is not None and schema != parts[0]:
+                raise ProgrammingError(
+                    f"Conflicting schemas: table_name {table_name!r} is qualified with schema {parts[0]!r} "
+                    f"but schema={schema!r} was also given. Use one or the other."
+                )
             parsed_schema = parts[0]
             parsed_table = parts[1]
 
