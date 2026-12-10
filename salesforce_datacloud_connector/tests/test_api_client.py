@@ -3,7 +3,9 @@ Tests for Data Cloud Query API client.
 """
 
 import json
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from email.utils import format_datetime
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -1421,3 +1423,161 @@ def test_execute_query_never_sends_row_limit():
     """The request must not carry queryRowLimit, otherwise the server silently truncates large
     results at that number of rows."""
     assert "queryRowLimit" not in _capture_query_body(_client())
+
+
+# --- Retry-After handling and the server trace id on errors -------------------------------------
+
+
+_STATUS_URL = f"{_QUERY_URL}/q1"
+_STATUS_OK = {"queryId": "q1", "completionStatus": "RESULTS_PRODUCED"}
+
+
+def _poll_after_failure(failure_headers, status=503):
+    """GET status once after one failing response; return the mocked time.sleep."""
+    with responses.RequestsMock() as rsps, patch("salesforce_datacloud_connector.api.client.time.sleep") as sleep:
+        rsps.add(responses.GET, _STATUS_URL, status=status, headers=failure_headers, body="busy")
+        rsps.add(responses.GET, _STATUS_URL, json=_STATUS_OK)
+        _client().get_query_status("q1")
+    return sleep
+
+
+def test_retry_after_seconds_is_honoured():
+    sleep = _poll_after_failure({"Retry-After": "2"})
+
+    sleep.assert_called_once_with(2)
+
+
+def test_retry_after_is_honoured_on_429():
+    sleep = _poll_after_failure({"Retry-After": "7"}, status=429)
+
+    sleep.assert_called_once_with(7)
+
+
+def test_retry_after_is_capped():
+    sleep = _poll_after_failure({"Retry-After": "3600"})
+
+    sleep.assert_called_once_with(DataCloudQueryClient.MAX_RETRY_AFTER_SECONDS)
+
+
+def test_retry_after_zero_is_honoured():
+    sleep = _poll_after_failure({"Retry-After": "0"})
+
+    sleep.assert_called_once_with(0)
+
+
+@pytest.mark.parametrize("value", ["soon", "", "-5", "1.5", "1_0", "Not, a date"])
+def test_invalid_retry_after_falls_back_to_the_default_wait(value):
+    sleep = _poll_after_failure({"Retry-After": value})
+
+    sleep.assert_called_once_with(DataCloudQueryClient.RETRY_WAIT_SECONDS)
+
+
+def test_missing_retry_after_uses_the_default_wait():
+    sleep = _poll_after_failure({})
+
+    sleep.assert_called_once_with(DataCloudQueryClient.RETRY_WAIT_SECONDS)
+
+
+def test_retry_after_http_date_is_honoured():
+    when = datetime.now(timezone.utc) + timedelta(seconds=20)
+    sleep = _poll_after_failure({"Retry-After": format_datetime(when, usegmt=True)})
+
+    (waited,) = sleep.call_args.args
+    assert 15 <= waited <= 20
+
+
+def test_retry_after_http_date_is_capped():
+    when = datetime.now(timezone.utc) + timedelta(hours=1)
+    sleep = _poll_after_failure({"Retry-After": format_datetime(when, usegmt=True)})
+
+    sleep.assert_called_once_with(DataCloudQueryClient.MAX_RETRY_AFTER_SECONDS)
+
+
+def test_retry_after_http_date_in_the_past_waits_zero():
+    when = datetime.now(timezone.utc) - timedelta(hours=1)
+    sleep = _poll_after_failure({"Retry-After": format_datetime(when, usegmt=True)})
+
+    sleep.assert_called_once_with(0)
+
+
+def test_network_error_retry_keeps_the_default_wait():
+    with responses.RequestsMock() as rsps, patch("salesforce_datacloud_connector.api.client.time.sleep") as sleep:
+        rsps.add(responses.GET, _STATUS_URL, body=requests.exceptions.ConnectionError("reset"))
+        rsps.add(responses.GET, _STATUS_URL, json=_STATUS_OK)
+        _client().get_query_status("q1")
+
+    sleep.assert_called_once_with(DataCloudQueryClient.RETRY_WAIT_SECONDS)
+
+
+def test_retry_after_does_not_make_the_query_post_retriable():
+    with responses.RequestsMock() as rsps, patch("salesforce_datacloud_connector.api.client.time.sleep") as sleep:
+        rsps.add(responses.POST, _QUERY_URL, status=503, headers={"Retry-After": "1"}, body="busy")
+        with pytest.raises(InternalError):
+            _client().execute_query("SELECT 1")
+
+        assert len(rsps.calls) == 1
+        sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("header", ["X-B3-TraceId", "x-b3-traceid", "x-trace-id", "X-Trace-Id"])
+def test_error_carries_the_trace_id_from_either_header(header):
+    err = _execute_expecting_error(503, headers={header: "463ac35c9f6413ad"}, body="")
+
+    assert err.trace_id == "463ac35c9f6413ad"
+    assert (
+        str(err)
+        == "Failed to execute query: HTTP 503 Service Unavailable\nSQLSTATE: HY000 (trace id: 463ac35c9f6413ad)"
+    )
+
+
+def test_b3_trace_id_wins_over_x_trace_id():
+    err = _execute_expecting_error(503, headers={"X-B3-TraceId": "b3id", "x-trace-id": "other"}, body="")
+
+    assert err.trace_id == "b3id"
+
+
+def test_trace_id_is_added_to_a_server_described_error():
+    header = _error_status_header("42P01", "table does not exist", queryId="q1")
+    err = _execute_expecting_error(400, headers={"x-hyperdb-status": header, "X-B3-TraceId": "abc123"}, body="")
+
+    assert type(err) is ProgrammingError
+    assert err.sqlstate == "42P01"
+    assert err.trace_id == "abc123"
+    assert str(err) == "Failed to execute query: table does not exist\nSQLSTATE: 42P01\nQUERY-ID: q1 (trace id: abc123)"
+
+
+def test_trace_id_is_reported_after_retries_are_exhausted():
+    with responses.RequestsMock() as rsps, patch("salesforce_datacloud_connector.api.client.time.sleep"):
+        for _ in range(4):
+            rsps.add(responses.GET, _STATUS_URL, status=503, headers={"X-B3-TraceId": "t1"}, body="")
+        with pytest.raises(InternalError) as excinfo:
+            _client().get_query_status("q1")
+
+    assert excinfo.value.trace_id == "t1"
+    assert "(trace id: t1)" in str(excinfo.value)
+
+
+def test_error_without_a_trace_id_header_is_unchanged():
+    err = _execute_expecting_error(400, body="")
+
+    assert err.trace_id is None
+    assert str(err) == "Failed to execute query: HTTP 400 Bad Request\nSQLSTATE: HY000"
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_blank_trace_id_header_is_ignored(value):
+    err = _execute_expecting_error(400, headers={"X-B3-TraceId": value}, body="")
+
+    assert err.trace_id is None
+    assert "trace id" not in str(err)
+
+
+def test_trace_id_is_optional_on_error_and_the_http_mapping():
+    from salesforce_datacloud_connector.exceptions import map_http_error_to_exception
+
+    assert Error("boom").trace_id is None
+    assert map_http_error_to_exception(500, "boom").trace_id is None
+    mapped = map_http_error_to_exception(500, "boom", trace_id="t9")
+    assert type(mapped) is InternalError
+    assert mapped.trace_id == "t9"
+    assert str(mapped) == "boom"  # the helper stores the id; the client formats the message

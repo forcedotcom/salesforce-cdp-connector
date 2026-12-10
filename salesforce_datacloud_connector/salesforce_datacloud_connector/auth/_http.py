@@ -77,7 +77,10 @@ def describe_error_response(response: requests.Response) -> str:
         else:
             detail = str(error or description or "")
     if not detail:
-        detail = (response.text or "").strip()[:500]
+        text = (response.text or "").strip()
+        # A gateway or proxy error page is HTML: not useful in an exception message.
+        is_html = "html" in response.headers.get("Content-Type", "").lower() or text.startswith("<")
+        detail = "" if is_html else text[:500]
 
     reason = f"HTTP {response.status_code}"
     return f"{reason} - {detail}" if detail else reason
