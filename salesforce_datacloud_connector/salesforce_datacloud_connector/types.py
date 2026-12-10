@@ -239,7 +239,7 @@ def infer_sql_parameter_type(value: Any) -> str:
     elif isinstance(value, str):
         return "Varchar"
     else:
-        # Default to Varchar for unknown types (will be stringified)
+        # Unknown types are not bound by this helper; see api/param_encoding.py (unsupported types raise ProgrammingError)
         return "Varchar"
 
 
