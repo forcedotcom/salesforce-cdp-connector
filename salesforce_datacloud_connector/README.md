@@ -505,8 +505,9 @@ command above.
 
 ### A query with a very large parameter value fails with HTTP 403
 
-Passing a very large value as a query parameter (on the order of 1 MB, for
-example a long string) can be rejected before the query runs:
+If a query that passes a very large parameter value (for example a string of
+around 1 MB) fails with HTTP 403, the request may have been rejected before
+the query ran:
 
 ```python
 cursor.execute("SELECT LENGTH(:s) AS n", {"s": "x" * 1_048_576})
@@ -516,10 +517,10 @@ The call raises an `OperationalError` whose message contains
 `HTTP 403 Forbidden` (with SQLSTATE `HY000`), and `e.http_status` is `403`.
 The server sends no further detail.
 
-This is a request-size limit enforced by the API gateway, not an
-authentication or permission problem. Your credentials and the connection are
-fine, so re-authenticating or changing permissions will not help. Because the gateway gives no detail, the
-connector cannot tell this case apart from any other 403.
+In this case the cause is a request-size limit enforced by the API gateway,
+usually not an authentication or permissions problem. Your credentials and the
+connection are fine, so re-authenticating or changing permissions will not
+help.
 
 To avoid it, keep parameter values small and do not pass large blobs or very
 long strings as query parameters.
