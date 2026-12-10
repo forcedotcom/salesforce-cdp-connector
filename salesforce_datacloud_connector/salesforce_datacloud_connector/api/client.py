@@ -15,8 +15,6 @@ and always requests JSON.
 
 import json
 import time
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
@@ -68,8 +66,6 @@ class DataCloudQueryClient:
     # Retry configuration
     MAX_RETRIES = 3
     RETRY_WAIT_SECONDS = 5
-    # Upper bound on a server-requested Retry-After wait, so a large value cannot stall the caller
-    MAX_RETRY_AFTER_SECONDS = 30
 
     # Long polling configuration (max wait time for status checks)
     MAX_WAIT_TIME_MS = 10000  # 10 seconds
@@ -208,7 +204,7 @@ class DataCloudQueryClient:
 
                 # Retry on 5xx and 429 (rate limiting), but never the query POST
                 if method != "POST" and retry_count < self.MAX_RETRIES:
-                    time.sleep(self._retry_delay(response))
+                    time.sleep(self.RETRY_WAIT_SECONDS)
 
                     return self._make_request(
                         method,
@@ -239,32 +235,6 @@ class DataCloudQueryClient:
                     auth_refreshed,
                 )
             raise OperationalError(f"Request failed: {e}") from e
-
-    def _retry_delay(self, response: requests.Response) -> float:
-        """
-        Seconds to wait before retrying a 5xx/429 response.
-
-        Honours the Retry-After header (delta-seconds or an HTTP-date), capped
-        at MAX_RETRY_AFTER_SECONDS. A missing or unparseable value falls back
-        to RETRY_WAIT_SECONDS.
-        """
-        value = (response.headers.get("Retry-After") or "").strip()
-        if not value:
-            return self.RETRY_WAIT_SECONDS
-
-        if value.isascii() and value.isdigit():
-            delay = int(value)
-        else:
-            try:
-                when = parsedate_to_datetime(value)
-            except (TypeError, ValueError):
-                # Python < 3.10 raises TypeError for an unparseable date
-                return self.RETRY_WAIT_SECONDS
-            if when.tzinfo is None:
-                when = when.replace(tzinfo=timezone.utc)
-            delay = max(0, (when - datetime.now(timezone.utc)).total_seconds())
-
-        return min(delay, self.MAX_RETRY_AFTER_SECONDS)
 
     @staticmethod
     def _trace_id(response: requests.Response) -> Optional[str]:

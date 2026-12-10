@@ -3,9 +3,7 @@ Tests for Data Cloud Query API client.
 """
 
 import json
-from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from email.utils import format_datetime
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -1425,98 +1423,11 @@ def test_execute_query_never_sends_row_limit():
     assert "queryRowLimit" not in _capture_query_body(_client())
 
 
-# --- Retry-After handling and the server trace id on errors -------------------------------------
+# --- The server trace id on errors -------------------------------------
 
 
 _STATUS_URL = f"{_QUERY_URL}/q1"
 _STATUS_OK = {"queryId": "q1", "completionStatus": "RESULTS_PRODUCED"}
-
-
-def _poll_after_failure(failure_headers, status=503):
-    """GET status once after one failing response; return the mocked time.sleep."""
-    with responses.RequestsMock() as rsps, patch("salesforce_datacloud_connector.api.client.time.sleep") as sleep:
-        rsps.add(responses.GET, _STATUS_URL, status=status, headers=failure_headers, body="busy")
-        rsps.add(responses.GET, _STATUS_URL, json=_STATUS_OK)
-        _client().get_query_status("q1")
-    return sleep
-
-
-def test_retry_after_seconds_is_honoured():
-    sleep = _poll_after_failure({"Retry-After": "2"})
-
-    sleep.assert_called_once_with(2)
-
-
-def test_retry_after_is_honoured_on_429():
-    sleep = _poll_after_failure({"Retry-After": "7"}, status=429)
-
-    sleep.assert_called_once_with(7)
-
-
-def test_retry_after_is_capped():
-    sleep = _poll_after_failure({"Retry-After": "3600"})
-
-    sleep.assert_called_once_with(DataCloudQueryClient.MAX_RETRY_AFTER_SECONDS)
-
-
-def test_retry_after_zero_is_honoured():
-    sleep = _poll_after_failure({"Retry-After": "0"})
-
-    sleep.assert_called_once_with(0)
-
-
-@pytest.mark.parametrize("value", ["soon", "", "-5", "1.5", "1_0", "Not, a date"])
-def test_invalid_retry_after_falls_back_to_the_default_wait(value):
-    sleep = _poll_after_failure({"Retry-After": value})
-
-    sleep.assert_called_once_with(DataCloudQueryClient.RETRY_WAIT_SECONDS)
-
-
-def test_missing_retry_after_uses_the_default_wait():
-    sleep = _poll_after_failure({})
-
-    sleep.assert_called_once_with(DataCloudQueryClient.RETRY_WAIT_SECONDS)
-
-
-def test_retry_after_http_date_is_honoured():
-    when = datetime.now(timezone.utc) + timedelta(seconds=20)
-    sleep = _poll_after_failure({"Retry-After": format_datetime(when, usegmt=True)})
-
-    (waited,) = sleep.call_args.args
-    assert 15 <= waited <= 20
-
-
-def test_retry_after_http_date_is_capped():
-    when = datetime.now(timezone.utc) + timedelta(hours=1)
-    sleep = _poll_after_failure({"Retry-After": format_datetime(when, usegmt=True)})
-
-    sleep.assert_called_once_with(DataCloudQueryClient.MAX_RETRY_AFTER_SECONDS)
-
-
-def test_retry_after_http_date_in_the_past_waits_zero():
-    when = datetime.now(timezone.utc) - timedelta(hours=1)
-    sleep = _poll_after_failure({"Retry-After": format_datetime(when, usegmt=True)})
-
-    sleep.assert_called_once_with(0)
-
-
-def test_network_error_retry_keeps_the_default_wait():
-    with responses.RequestsMock() as rsps, patch("salesforce_datacloud_connector.api.client.time.sleep") as sleep:
-        rsps.add(responses.GET, _STATUS_URL, body=requests.exceptions.ConnectionError("reset"))
-        rsps.add(responses.GET, _STATUS_URL, json=_STATUS_OK)
-        _client().get_query_status("q1")
-
-    sleep.assert_called_once_with(DataCloudQueryClient.RETRY_WAIT_SECONDS)
-
-
-def test_retry_after_does_not_make_the_query_post_retriable():
-    with responses.RequestsMock() as rsps, patch("salesforce_datacloud_connector.api.client.time.sleep") as sleep:
-        rsps.add(responses.POST, _QUERY_URL, status=503, headers={"Retry-After": "1"}, body="busy")
-        with pytest.raises(InternalError):
-            _client().execute_query("SELECT 1")
-
-        assert len(rsps.calls) == 1
-        sleep.assert_not_called()
 
 
 @pytest.mark.parametrize("header", ["X-B3-TraceId", "x-b3-traceid", "x-trace-id", "X-Trace-Id"])
