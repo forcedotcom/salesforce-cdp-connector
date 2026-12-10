@@ -230,6 +230,8 @@ class Cursor:
         self, operation: str, parameters: Optional[Dict[str, Any]], settings: Optional[Dict[str, Any]]
     ) -> "Cursor":
         response = self._client.execute_query(operation, parameters, settings=settings)
+        if response.status is None:
+            raise OperationalError("Query response did not include a query status")
 
         # The server returns the query id only when the POST returns, so a
         # cancel() issued before that point could not reach the query. Honour

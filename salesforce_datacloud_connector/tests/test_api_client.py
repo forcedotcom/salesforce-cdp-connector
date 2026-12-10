@@ -1421,3 +1421,123 @@ def test_execute_query_never_sends_row_limit():
     """The request must not carry queryRowLimit, otherwise the server silently truncates large
     results at that number of rows."""
     assert "queryRowLimit" not in _capture_query_body(_client())
+
+
+# --- Malformed 200 responses must surface as DB-API errors ---------------------------------------
+
+_ROWS_URL = "https://test.c360a.salesforce.com/api/v3/query/query123/rows"
+_STATUS_URL = "https://test.c360a.salesforce.com/api/v3/query/query123"
+_OK_STATUS_HEADER = json.dumps({"queryId": "q1", "completionStatus": "RESULTS_PRODUCED", "rowCount": 1})
+_GOOD_ARROW = build_arrow_ipc_bytes([pa.field("n", pa.int64(), nullable=True)], [(i,) for i in range(500)])
+_HTML_BODY = b"<html><head><title>502</title></head><body><h1>Bad Gateway</h1></body></html>"
+
+_BAD_ARROW_BODIES = [
+    pytest.param(_HTML_BODY, id="html"),
+    pytest.param(b'{"error": "nope"}', id="json"),
+    pytest.param(_GOOD_ARROW[:20], id="truncated-header"),
+    pytest.param(_GOOD_ARROW[: len(_GOOD_ARROW) // 2], id="truncated-body"),
+]
+
+
+def _assert_malformed(exc_info, response_status=200):
+    err = exc_info.value
+    assert isinstance(err, OperationalError)
+    assert err.http_status == response_status
+    assert f"HTTP {response_status}" in str(err)
+    assert "mock_token_12345" not in str(err)
+
+
+@pytest.mark.parametrize("body", _BAD_ARROW_BODIES)
+@responses.activate
+def test_execute_query_malformed_arrow_body_raises_operational_error(body):
+    responses.add(responses.POST, _QUERY_URL, body=body, headers={"x-hyperdb-status": _OK_STATUS_HEADER}, status=200)
+
+    with pytest.raises(Error) as exc_info:
+        _client().execute_query("SELECT 1")
+
+    _assert_malformed(exc_info)
+    assert exc_info.value.__cause__ is not None
+
+
+@pytest.mark.parametrize("body", _BAD_ARROW_BODIES)
+@responses.activate
+def test_fetch_results_malformed_arrow_body_raises_operational_error(body):
+    responses.add(responses.GET, _ROWS_URL, body=body, status=200)
+
+    with pytest.raises(Error) as exc_info:
+        _client().fetch_results("query123", offset=0)
+
+    _assert_malformed(exc_info)
+
+
+@responses.activate
+def test_malformed_html_body_is_reported_as_stripped_text():
+    responses.add(responses.GET, _ROWS_URL, body=_HTML_BODY, status=200)
+
+    with pytest.raises(OperationalError) as exc_info:
+        _client().fetch_results("query123", offset=0)
+
+    message = str(exc_info.value)
+    assert "Bad Gateway" in message
+    assert "<html>" not in message and "<h1>" not in message
+
+
+@responses.activate
+def test_malformed_binary_body_is_reported_by_size_only():
+    body = _GOOD_ARROW[: len(_GOOD_ARROW) // 2]
+    responses.add(responses.GET, _ROWS_URL, body=body, status=200)
+
+    with pytest.raises(OperationalError) as exc_info:
+        _client().fetch_results("query123", offset=0)
+
+    assert f"<binary body, {len(body)} bytes>" in str(exc_info.value)
+
+
+@responses.activate
+def test_malformed_body_excerpt_is_truncated():
+    responses.add(responses.GET, _ROWS_URL, body=b"<p>" + b"x" * 5000 + b"</p>", status=200)
+
+    with pytest.raises(OperationalError) as exc_info:
+        _client().fetch_results("query123", offset=0)
+
+    assert 0 < str(exc_info.value).count("x") <= 200
+
+
+@pytest.mark.parametrize("header", ["not json", "{truncated", "[]", "null", '"text"'])
+@responses.activate
+def test_execute_query_malformed_status_header_raises_operational_error(header):
+    responses.add(responses.POST, _QUERY_URL, body=_EMPTY_ARROW, headers={"x-hyperdb-status": header}, status=200)
+
+    with pytest.raises(Error) as exc_info:
+        _client().execute_query("SELECT 1")
+
+    assert isinstance(exc_info.value, OperationalError)
+    assert "status" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(_HTML_BODY, id="html"),
+        pytest.param(b"", id="empty"),
+        pytest.param(b'{"queryId": "q1", "rowC', id="truncated-json"),
+        pytest.param(b"[1, 2]", id="json-array"),
+        pytest.param(b'{"completionStatus": null}', id="null-field"),
+    ],
+)
+@responses.activate
+def test_get_query_status_malformed_body_raises_operational_error(body):
+    responses.add(responses.GET, _STATUS_URL, body=body, status=200)
+
+    with pytest.raises(Error) as exc_info:
+        _client().get_query_status("query123")
+
+    _assert_malformed(exc_info)
+
+
+@responses.activate
+def test_poll_until_complete_malformed_status_body_raises_operational_error():
+    responses.add(responses.GET, _STATUS_URL, body=_HTML_BODY, status=200)
+
+    with pytest.raises(OperationalError):
+        _client().poll_until_complete("query123")
