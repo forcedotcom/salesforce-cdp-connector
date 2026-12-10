@@ -4,6 +4,7 @@ DB-API 2.0 Cursor implementation for Salesforce Data Cloud.
 The Cursor class executes queries and manages result retrieval.
 """
 
+import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -11,6 +12,9 @@ from .api.client import DataCloudQueryClient
 from .api.models import ColumnMetadata, QueryStatus
 from .exceptions import DataError, Error, InterfaceError, NotSupportedError, OperationalError, ProgrammingError
 from .types import build_description_tuple, convert_datacloud_value
+
+# Leading whitespace and SQL comments, which the server ignores before the first keyword.
+_LEADING_NOISE = re.compile(r"(?:\s+|/\*.*?\*/|--[^\n]*)*", re.DOTALL)
 
 
 class Cursor:
@@ -205,7 +209,7 @@ class Cursor:
             raise ProgrammingError(f"SQL must be a string, got {type(operation).__name__}")
 
         # Check for unsupported operations (V1 is read-only)
-        operation_upper = operation.strip().upper()
+        operation_upper = _LEADING_NOISE.sub("", operation, count=1).upper()
         if any(
             operation_upper.startswith(cmd)
             for cmd in ("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE")
@@ -281,7 +285,8 @@ class Cursor:
             seq_of_parameters: List of parameter dicts
 
         Raises:
-            NotSupportedError: V1 does not optimize executemany
+            Whatever execute() raises for a parameter set (e.g. NotSupportedError for
+            DML/DDL, ProgrammingError for a non-string query).
         """
         self._check_closed()
 
