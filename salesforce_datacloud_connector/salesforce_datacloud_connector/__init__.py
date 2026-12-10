@@ -77,6 +77,16 @@ from .auth.direct_token import DirectCdpTokenProvider
 from .auth.token_exchanger import DataCloudTokenExchanger
 
 
+def _check_header_option(name: str, value: Optional[str]) -> None:
+    """Reject a header-bound option at connect() instead of on the first request."""
+    if value is None:
+        return
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string, got {type(value).__name__}")
+    if not value.isascii() or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError(f"{name} must contain only printable ASCII characters")
+
+
 def connect(
     login_url: str = "https://login.salesforce.com",
     auth_type: str = "username_password",
@@ -144,7 +154,8 @@ def connect(
 
     Raises:
         ValueError: If required parameters are missing for the selected auth type,
-            or if timeout is not positive
+            if timeout is not positive, or if user_agent or workload is not a
+            printable ASCII string
         OperationalError: If authentication fails
 
     Examples:
@@ -176,6 +187,9 @@ def connect(
             refresh_token="refresh_token_here"
         )
     """
+    _check_header_option("user_agent", user_agent)
+    _check_header_option("workload", workload)
+
     # One Session (and one timeout) shared by the OAuth, token-exchange and query calls.
     http = HttpOptions(timeout=timeout)
     # Token requests identify the driver the same way query requests do.

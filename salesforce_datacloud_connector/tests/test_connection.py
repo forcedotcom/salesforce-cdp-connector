@@ -610,3 +610,11 @@ def test_get_table_metadata_schema_resolution(table_name, schema, expected_schem
     assert lookup.call_args.kwargs["schema"] == expected_schema
     assert lookup.call_args.kwargs["table_name"] == expected_table
     conn.close()
+
+
+@pytest.mark.parametrize("option", ["user_agent", "workload"])
+@pytest.mark.parametrize("value", [123, b"app", "bad\nvalue", "bad\x00value", "caf\u00e9", "\u65e5\u672c"])
+def test_connect_rejects_invalid_header_options_before_any_request(option, value):
+    """A value that cannot go in an HTTP header fails at connect(), before auth or any request."""
+    with pytest.raises(ValueError, match=option):
+        sfdc.connect(auth_type="cdp_token", cdp_token="t", tenant_endpoint="tenant.example.com", **{option: value})
