@@ -291,10 +291,11 @@ class DataCloudQueryClient:
             Failed to execute query: <server message>
             SQLSTATE: <sqlstate>
             QUERY-ID: <query id>        (only when the server sent one)
+            TRACE-ID: <trace id>        (only when the response carried one)
 
-        When the response carries a trace id header, " (trace id: <id>)" is
-        appended to the end of the message and the id is set on the exception's
-        trace_id attribute.
+        The TRACE-ID line comes last and is left out if the message already
+        contains the trace id (for example the server text has [TraceId:<id>]).
+        The id is also set on the exception's trace_id attribute.
 
         The "Failed to execute query" prefix is only for the query POST; the
         status, row fetch and cancel calls use "Query request failed".
@@ -327,8 +328,8 @@ class DataCloudQueryClient:
             message += f"\nQUERY-ID: {query_id}"
 
         trace_id = self._trace_id(response)
-        if trace_id:
-            message += f" (trace id: {trace_id})"
+        if trace_id and trace_id not in message:
+            message += f"\nTRACE-ID: {trace_id}"
 
         raise map_http_error_to_exception(
             response.status_code, message, sqlstate=sqlstate, details=details, trace_id=trace_id

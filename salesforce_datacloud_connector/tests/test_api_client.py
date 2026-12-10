@@ -1525,8 +1525,7 @@ def test_error_carries_the_trace_id_from_either_header(header):
 
     assert err.trace_id == "463ac35c9f6413ad"
     assert (
-        str(err)
-        == "Failed to execute query: HTTP 503 Service Unavailable\nSQLSTATE: HY000 (trace id: 463ac35c9f6413ad)"
+        str(err) == "Failed to execute query: HTTP 503 Service Unavailable\nSQLSTATE: HY000\nTRACE-ID: 463ac35c9f6413ad"
     )
 
 
@@ -1543,7 +1542,25 @@ def test_trace_id_is_added_to_a_server_described_error():
     assert type(err) is ProgrammingError
     assert err.sqlstate == "42P01"
     assert err.trace_id == "abc123"
-    assert str(err) == "Failed to execute query: table does not exist\nSQLSTATE: 42P01\nQUERY-ID: q1 (trace id: abc123)"
+    assert str(err) == "Failed to execute query: table does not exist\nSQLSTATE: 42P01\nQUERY-ID: q1\nTRACE-ID: abc123"
+
+
+def test_trace_id_does_not_pollute_the_query_id_line():
+    header = _error_status_header("42P01", "table does not exist", queryId="q1")
+    err = _execute_expecting_error(400, headers={"x-hyperdb-status": header, "X-B3-TraceId": "abc123"}, body="")
+
+    lines = str(err).split("\n")
+    assert "QUERY-ID: q1" in lines
+    assert lines[-1] == "TRACE-ID: abc123"
+
+
+def test_trace_id_is_not_repeated_when_the_server_text_already_has_it():
+    header = _error_status_header("42P01", "table does not exist [TraceId:abc123]", queryId="q1")
+    err = _execute_expecting_error(400, headers={"x-hyperdb-status": header, "X-B3-TraceId": "abc123"}, body="")
+
+    assert err.trace_id == "abc123"
+    assert str(err).count("abc123") == 1
+    assert "TRACE-ID:" not in str(err)
 
 
 def test_trace_id_is_reported_after_retries_are_exhausted():
@@ -1554,7 +1571,7 @@ def test_trace_id_is_reported_after_retries_are_exhausted():
             _client().get_query_status("q1")
 
     assert excinfo.value.trace_id == "t1"
-    assert "(trace id: t1)" in str(excinfo.value)
+    assert str(excinfo.value).endswith("\nTRACE-ID: t1")
 
 
 def test_error_without_a_trace_id_header_is_unchanged():
@@ -1569,7 +1586,7 @@ def test_blank_trace_id_header_is_ignored(value):
     err = _execute_expecting_error(400, headers={"X-B3-TraceId": value}, body="")
 
     assert err.trace_id is None
-    assert "trace id" not in str(err)
+    assert "TRACE-ID" not in str(err)
 
 
 def test_trace_id_is_optional_on_error_and_the_http_mapping():
