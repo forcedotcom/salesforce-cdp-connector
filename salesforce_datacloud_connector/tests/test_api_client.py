@@ -1178,6 +1178,31 @@ def test_idempotent_get_is_still_retried_after_a_network_error():
         assert len(rsps.calls) == 2
 
 
+def _sleep_after_429(headers):
+    status_url = f"{_QUERY_URL}/q1"
+    with responses.RequestsMock() as rsps, patch("salesforce_datacloud_connector.api.client.time.sleep") as sleep:
+        rsps.add(responses.GET, status_url, status=429, headers=headers, body="")
+        rsps.add(responses.GET, status_url, json={"queryId": "q1", "completionStatus": "RESULTS_PRODUCED"})
+
+        _client().get_query_status("q1")
+
+        sleep.assert_called_once()
+        return sleep.call_args.args[0]
+
+
+def test_retried_response_waits_for_retry_after():
+    assert _sleep_after_429({"Retry-After": "2"}) == 2
+
+
+def test_retry_after_is_capped():
+    assert _sleep_after_429({"Retry-After": "3600"}) == DataCloudQueryClient.MAX_RETRY_AFTER_SECONDS
+
+
+@pytest.mark.parametrize("headers", [{}, {"Retry-After": "abc"}], ids=["missing", "invalid"])
+def test_missing_or_invalid_retry_after_uses_default_wait(headers):
+    assert _sleep_after_429(headers) == DataCloudQueryClient.RETRY_WAIT_SECONDS
+
+
 def test_query_post_still_retried_once_after_an_expired_token():
     """A 401 is rejected before the query runs, so the single refresh-and-resend stays safe."""
     refreshed = []

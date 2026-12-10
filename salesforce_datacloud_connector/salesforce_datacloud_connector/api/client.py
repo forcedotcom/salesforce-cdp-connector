@@ -66,6 +66,7 @@ class DataCloudQueryClient:
     # Retry configuration
     MAX_RETRIES = 3
     RETRY_WAIT_SECONDS = 5
+    MAX_RETRY_AFTER_SECONDS = 30
 
     # Long polling configuration (max wait time for status checks)
     MAX_WAIT_TIME_MS = 10000  # 10 seconds
@@ -204,7 +205,7 @@ class DataCloudQueryClient:
 
                 # Retry on 5xx and 429 (rate limiting), but never the query POST
                 if method != "POST" and retry_count < self.MAX_RETRIES:
-                    time.sleep(self.RETRY_WAIT_SECONDS)
+                    time.sleep(self._retry_wait(response))
 
                     return self._make_request(
                         method,
@@ -235,6 +236,14 @@ class DataCloudQueryClient:
                     auth_refreshed,
                 )
             raise OperationalError(f"Request failed: {e}") from e
+
+    def _retry_wait(self, response) -> float:
+        """Seconds to wait before retrying: Retry-After capped at the max, else the default."""
+        try:
+            wait = float(response.headers.get("Retry-After", self.RETRY_WAIT_SECONDS))
+        except ValueError:
+            return self.RETRY_WAIT_SECONDS
+        return min(wait, self.MAX_RETRY_AFTER_SECONDS) if wait >= 0 else self.RETRY_WAIT_SECONDS
 
     @staticmethod
     def _trace_id(response: requests.Response) -> Optional[str]:
