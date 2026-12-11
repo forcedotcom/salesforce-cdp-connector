@@ -592,6 +592,8 @@ class DataCloudQueryClient:
             if not response.content:
                 return QueryResponse(data=[], metadata=[], returned_rows=0)
             return self._arrow_from_response(response)
+        except OperationalError:
+            raise
         except Exception as e:
             # Handle "Request out of range" gracefully (400 error)
             if "out of range" in str(e).lower():

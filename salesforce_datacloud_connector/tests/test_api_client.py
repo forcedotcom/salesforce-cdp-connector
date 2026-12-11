@@ -1511,6 +1511,30 @@ def test_fetch_results_malformed_arrow_body_raises_operational_error(body):
 
 
 @responses.activate
+def test_fetch_results_malformed_200_body_mentioning_out_of_range_is_not_an_empty_result():
+    responses.add(responses.GET, _ROWS_URL, body="<p>Request out of range</p>", status=200)
+
+    with pytest.raises(OperationalError):
+        _client().fetch_results("query123", offset=0)
+
+
+@responses.activate
+def test_fetch_results_400_request_out_of_range_returns_an_empty_response():
+    responses.add(
+        responses.GET,
+        _ROWS_URL,
+        body="",
+        headers={"x-hyperdb-status": _error_status_header("HY000", "Request out of range")},
+        status=400,
+    )
+
+    response = _client().fetch_results("query123", offset=10**9)
+
+    assert response.data == []
+    assert response.returned_rows == 0
+
+
+@responses.activate
 def test_malformed_html_body_is_reported_as_stripped_text():
     responses.add(responses.GET, _ROWS_URL, body=_HTML_BODY, status=200)
 
