@@ -187,7 +187,7 @@ class Cursor:
             parameters: Named parameters dict (e.g., {"param": "value"})
             settings: Per-call query settings (e.g. {"time_zone": "UTC"}),
                 merged over the connection-level defaults; per-call wins on
-                collision
+                collision, and a value of None drops that setting for this call
 
         Returns:
             Self (allows chaining)
