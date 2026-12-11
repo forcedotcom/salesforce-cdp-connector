@@ -16,7 +16,7 @@ and always requests JSON.
 import json
 import re
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import requests
 
@@ -419,22 +419,37 @@ class DataCloudQueryClient:
             sql_params.append(self._param_entry(params[name]))
         return new_sql, sql_params
 
-    def _merge_settings(self, settings: Optional[Dict[str, str]]) -> Dict[str, str]:
+    @staticmethod
+    def _check_settings(settings: Optional[Dict[str, Optional[str]]]) -> Dict[str, Optional[str]]:
+        """Return settings ({} for None), raising ProgrammingError unless it is a mapping with string names."""
+        if settings is None:
+            return {}
+        if not isinstance(settings, Mapping):
+            raise ProgrammingError(f"Query settings must be a mapping, got {type(settings).__name__}")
+        for key in settings:
+            if not isinstance(key, str):
+                raise ProgrammingError(f"Query setting name {key!r} must be a string, got {type(key).__name__}")
+        return settings
+
+    def _merge_settings(self, settings: Optional[Dict[str, Optional[str]]]) -> Dict[str, str]:
         """
         Merge connection-level default settings with per-call settings.
 
-        Per-call settings win on key collision. Values must be strings, matching
-        the server's Map<String,String> contract (same shape as the JDBC driver's
-        gRPC QueryParam.settings).
+        Per-call settings win on key collision, and a per-call value of None drops
+        that key for this call. Values must be strings, matching the server's
+        Map<String,String> contract (same shape as the JDBC driver's gRPC
+        QueryParam.settings). Names are passed through unchanged, as the JDBC driver does.
 
         Raises:
-            ProgrammingError: If any setting value is not a string
+            ProgrammingError: If settings is not a mapping, a name is not a string,
+                or a value is neither a string nor (per call) None
         """
-        merged = {**self.default_settings, **(settings or {})}
+        per_call = self._check_settings(settings)
+        merged = {**self.default_settings, **per_call}
         for key, value in merged.items():
-            if not isinstance(value, str):
+            if not isinstance(value, str) and not (value is None and key in per_call):
                 raise ProgrammingError(f"Query setting '{key}' must be a string, got {type(value).__name__}")
-        return merged
+        return {key: value for key, value in merged.items() if value is not None}
 
     def execute_query(
         self,
@@ -449,13 +464,14 @@ class DataCloudQueryClient:
             sql: SQL query string
             parameters: Named parameters dict (e.g., {"status": "Active"})
             settings: Per-call query settings (e.g. {"time_zone": "UTC"}), merged
-                over the connection-level defaults; per-call wins on collision
+                over the connection-level defaults; per-call wins on collision.
+                A value of None drops that setting for this call.
 
         Returns:
             QueryResponse with initial results and status
 
         Raises:
-            ProgrammingError: For SQL syntax errors (400) or a non-string setting value
+            ProgrammingError: For SQL syntax errors (400) or an invalid setting
             OperationalError: For auth/network failures (401, 403, 500+)
         """
         # v3 accepts only positional (qmark) parameters; rewrite any :name
