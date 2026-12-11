@@ -209,3 +209,25 @@ def test_401_without_callback_raises_immediately():
     with pytest.raises(OperationalError):
         client._make_request("GET", QUERY_URL)
     assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_html_error_body_is_not_echoed(sleeps):
+    responses.post(
+        TOKEN_URL,
+        status=403,
+        body="<html><head><title>Blocked</title></head><body><h1>Access denied</h1></body></html>",
+        content_type="text/html",
+    )
+    with pytest.raises(OperationalError) as exc:
+        _password_auth().get_oauth_token()
+    assert str(exc.value).endswith("HTTP 403")
+    assert "<" not in str(exc.value)
+
+
+@responses.activate
+def test_html_looking_body_without_content_type_is_not_echoed(sleeps):
+    responses.post(TOKEN_URL, status=403, body="  <!DOCTYPE html><html>nope</html>", content_type="text/plain")
+    with pytest.raises(OperationalError) as exc:
+        _password_auth().get_oauth_token()
+    assert str(exc.value).endswith("HTTP 403")

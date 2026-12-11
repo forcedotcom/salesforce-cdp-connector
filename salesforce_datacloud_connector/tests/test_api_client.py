@@ -1218,6 +1218,31 @@ def test_idempotent_get_is_still_retried_after_a_network_error():
         assert len(rsps.calls) == 2
 
 
+def _sleep_after_429(headers):
+    status_url = f"{_QUERY_URL}/q1"
+    with responses.RequestsMock() as rsps, patch("salesforce_datacloud_connector.api.client.time.sleep") as sleep:
+        rsps.add(responses.GET, status_url, status=429, headers=headers, body="")
+        rsps.add(responses.GET, status_url, json={"queryId": "q1", "completionStatus": "RESULTS_PRODUCED"})
+
+        _client().get_query_status("q1")
+
+        sleep.assert_called_once()
+        return sleep.call_args.args[0]
+
+
+def test_retried_response_waits_for_retry_after():
+    assert _sleep_after_429({"Retry-After": "2"}) == 2
+
+
+def test_retry_after_is_capped():
+    assert _sleep_after_429({"Retry-After": "3600"}) == DataCloudQueryClient.MAX_RETRY_AFTER_SECONDS
+
+
+@pytest.mark.parametrize("headers", [{}, {"Retry-After": "abc"}], ids=["missing", "invalid"])
+def test_missing_or_invalid_retry_after_uses_default_wait(headers):
+    assert _sleep_after_429(headers) == DataCloudQueryClient.RETRY_WAIT_SECONDS
+
+
 def test_query_post_still_retried_once_after_an_expired_token():
     """A 401 is rejected before the query runs, so the single refresh-and-resend stays safe."""
     refreshed = []
@@ -1461,3 +1486,91 @@ def test_execute_query_never_sends_row_limit():
     """The request must not carry queryRowLimit, otherwise the server silently truncates large
     results at that number of rows."""
     assert "queryRowLimit" not in _capture_query_body(_client())
+
+
+# --- The server trace id on errors -------------------------------------
+
+
+_STATUS_URL = f"{_QUERY_URL}/q1"
+_STATUS_OK = {"queryId": "q1", "completionStatus": "RESULTS_PRODUCED"}
+
+
+@pytest.mark.parametrize("header", ["X-B3-TraceId", "x-b3-traceid", "x-trace-id", "X-Trace-Id"])
+def test_error_carries_the_trace_id_from_either_header(header):
+    err = _execute_expecting_error(503, headers={header: "463ac35c9f6413ad"}, body="")
+
+    assert err.trace_id == "463ac35c9f6413ad"
+    assert (
+        str(err) == "Failed to execute query: HTTP 503 Service Unavailable\nSQLSTATE: HY000\nTRACE-ID: 463ac35c9f6413ad"
+    )
+
+
+def test_b3_trace_id_wins_over_x_trace_id():
+    err = _execute_expecting_error(503, headers={"X-B3-TraceId": "b3id", "x-trace-id": "other"}, body="")
+
+    assert err.trace_id == "b3id"
+
+
+def test_trace_id_is_added_to_a_server_described_error():
+    header = _error_status_header("42P01", "table does not exist", queryId="q1")
+    err = _execute_expecting_error(400, headers={"x-hyperdb-status": header, "X-B3-TraceId": "abc123"}, body="")
+
+    assert type(err) is ProgrammingError
+    assert err.sqlstate == "42P01"
+    assert err.trace_id == "abc123"
+    assert str(err) == "Failed to execute query: table does not exist\nSQLSTATE: 42P01\nQUERY-ID: q1\nTRACE-ID: abc123"
+
+
+def test_trace_id_does_not_pollute_the_query_id_line():
+    header = _error_status_header("42P01", "table does not exist", queryId="q1")
+    err = _execute_expecting_error(400, headers={"x-hyperdb-status": header, "X-B3-TraceId": "abc123"}, body="")
+
+    lines = str(err).split("\n")
+    assert "QUERY-ID: q1" in lines
+    assert lines[-1] == "TRACE-ID: abc123"
+
+
+def test_trace_id_is_not_repeated_when_the_server_text_already_has_it():
+    header = _error_status_header("42P01", "table does not exist [TraceId:abc123]", queryId="q1")
+    err = _execute_expecting_error(400, headers={"x-hyperdb-status": header, "X-B3-TraceId": "abc123"}, body="")
+
+    assert err.trace_id == "abc123"
+    assert str(err).count("abc123") == 1
+    assert "TRACE-ID:" not in str(err)
+
+
+def test_trace_id_is_reported_after_retries_are_exhausted():
+    with responses.RequestsMock() as rsps, patch("salesforce_datacloud_connector.api.client.time.sleep"):
+        for _ in range(4):
+            rsps.add(responses.GET, _STATUS_URL, status=503, headers={"X-B3-TraceId": "t1"}, body="")
+        with pytest.raises(InternalError) as excinfo:
+            _client().get_query_status("q1")
+
+    assert excinfo.value.trace_id == "t1"
+    assert str(excinfo.value).endswith("\nTRACE-ID: t1")
+
+
+def test_error_without_a_trace_id_header_is_unchanged():
+    err = _execute_expecting_error(400, body="")
+
+    assert err.trace_id is None
+    assert str(err) == "Failed to execute query: HTTP 400 Bad Request\nSQLSTATE: HY000"
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_blank_trace_id_header_is_ignored(value):
+    err = _execute_expecting_error(400, headers={"X-B3-TraceId": value}, body="")
+
+    assert err.trace_id is None
+    assert "TRACE-ID" not in str(err)
+
+
+def test_trace_id_is_optional_on_error_and_the_http_mapping():
+    from salesforce_datacloud_connector.exceptions import map_http_error_to_exception
+
+    assert Error("boom").trace_id is None
+    assert map_http_error_to_exception(500, "boom").trace_id is None
+    mapped = map_http_error_to_exception(500, "boom", trace_id="t9")
+    assert type(mapped) is InternalError
+    assert mapped.trace_id == "t9"
+    assert str(mapped) == "boom"  # the helper stores the id; the client formats the message

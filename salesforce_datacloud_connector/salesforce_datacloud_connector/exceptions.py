@@ -32,6 +32,7 @@ class Error(Exception):
         http_status: Optional[int] = None,
         sqlstate: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
+        trace_id: Optional[str] = None,
     ):
         """
         Initialize the error.
@@ -43,12 +44,15 @@ class Error(Exception):
                 (e.g. "42P01" for an unknown table)
             details: Optional server-side error details (customerDetail,
                 position, errorSource, ...)
+            trace_id: Optional server trace id from the response headers, for
+                correlating a failure with server-side logs
         """
         super().__init__(message)
         self.message = message
         self.http_status = http_status
         self.sqlstate = sqlstate
         self.details = details
+        self.trace_id = trace_id
 
 
 class InterfaceError(Error):
@@ -175,6 +179,7 @@ def map_http_error_to_exception(
     default_message: str = "Database error",
     sqlstate: Optional[str] = None,
     details: Optional[Dict[str, Any]] = None,
+    trace_id: Optional[str] = None,
 ) -> Error:
     """
     Map an API error to the appropriate DB-API 2.0 exception type.
@@ -190,6 +195,7 @@ def map_http_error_to_exception(
         default_message: Default message if none provided
         sqlstate: Optional SQLSTATE reported by the server
         details: Optional server-side error details
+        trace_id: Optional server trace id from the response headers
 
     Returns:
         Appropriate exception instance
@@ -199,7 +205,7 @@ def map_http_error_to_exception(
     exception_class = _SQLSTATE_CLASS_TO_EXCEPTION.get(sqlstate[:2]) if sqlstate else None
     if exception_class is None:
         exception_class = _http_status_to_exception_class(status_code)
-    return exception_class(error_message, status_code, sqlstate=sqlstate, details=details)
+    return exception_class(error_message, status_code, sqlstate=sqlstate, details=details, trace_id=trace_id)
 
 
 def _http_status_to_exception_class(status_code: int):

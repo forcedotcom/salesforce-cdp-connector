@@ -66,6 +66,7 @@ class DataCloudQueryClient:
     # Retry configuration
     MAX_RETRIES = 3
     RETRY_WAIT_SECONDS = 5
+    MAX_RETRY_AFTER_SECONDS = 30
 
     # Long polling configuration (max wait time for status checks)
     MAX_WAIT_TIME_MS = 10000  # 10 seconds
@@ -204,7 +205,7 @@ class DataCloudQueryClient:
 
                 # Retry on 5xx and 429 (rate limiting), but never the query POST
                 if method != "POST" and retry_count < self.MAX_RETRIES:
-                    time.sleep(self.RETRY_WAIT_SECONDS)
+                    time.sleep(self._retry_wait(response))
 
                     return self._make_request(
                         method,
@@ -236,6 +237,25 @@ class DataCloudQueryClient:
                 )
             raise OperationalError(f"Request failed: {e}") from e
 
+    def _retry_wait(self, response) -> float:
+        """Seconds to wait before retrying: Retry-After capped at the max, else the default."""
+        try:
+            wait = float(response.headers.get("Retry-After", self.RETRY_WAIT_SECONDS))
+        except ValueError:
+            return self.RETRY_WAIT_SECONDS
+        return min(wait, self.MAX_RETRY_AFTER_SECONDS) if wait >= 0 else self.RETRY_WAIT_SECONDS
+
+    @staticmethod
+    def _trace_id(response: requests.Response) -> Optional[str]:
+        """
+        Return the server trace id from the response headers, or None.
+        """
+        for name in ("X-B3-TraceId", "x-trace-id"):
+            value = (response.headers.get(name) or "").strip()
+            if value:
+                return value
+        return None
+
     def _raise_api_error(self, response: requests.Response, method: str):
         """
         Raise appropriate exception for API error response.
@@ -247,6 +267,11 @@ class DataCloudQueryClient:
             Failed to execute query: <server message>
             SQLSTATE: <sqlstate>
             QUERY-ID: <query id>        (only when the server sent one)
+            TRACE-ID: <trace id>        (only when the response carried one)
+
+        The TRACE-ID line comes last and is left out if the message already
+        contains the trace id (for example the server text has [TraceId:<id>]).
+        The id is also set on the exception's trace_id attribute.
 
         The "Failed to execute query" prefix is only for the query POST; the
         status, row fetch and cancel calls use "Query request failed".
@@ -278,7 +303,13 @@ class DataCloudQueryClient:
         if query_id:
             message += f"\nQUERY-ID: {query_id}"
 
-        raise map_http_error_to_exception(response.status_code, message, sqlstate=sqlstate, details=details)
+        trace_id = self._trace_id(response)
+        if trace_id and trace_id not in message:
+            message += f"\nTRACE-ID: {trace_id}"
+
+        raise map_http_error_to_exception(
+            response.status_code, message, sqlstate=sqlstate, details=details, trace_id=trace_id
+        )
 
     @staticmethod
     def _status_header(response: requests.Response) -> Optional[Dict[str, Any]]:
