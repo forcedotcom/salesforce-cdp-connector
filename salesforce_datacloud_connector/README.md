@@ -502,6 +502,30 @@ df = cursor.fetch_df()
 If pandas is missing, `fetch_df()` raises an `ImportError` with the install
 command above.
 
+## Troubleshooting
+
+### A query with a very large parameter value fails with HTTP 403
+
+If a query that passes a very large parameter value (for example a string of
+around 1 MB) fails with HTTP 403, the request may have been rejected before
+the query ran:
+
+```python
+cursor.execute("SELECT LENGTH(:s) AS n", {"s": "x" * 1_048_576})
+```
+
+The call raises an `OperationalError` whose message contains
+`HTTP 403 Forbidden` (with SQLSTATE `HY000`), and `e.http_status` is `403`.
+The server sends no further detail.
+
+In this case the cause is a request-size limit enforced by the API gateway,
+usually not an authentication or permissions problem. Your credentials and the
+connection are fine, so re-authenticating or changing permissions will not
+help.
+
+To avoid it, keep parameter values small and do not pass large blobs or very
+long strings as query parameters.
+
 ## Beta-period limitations
 
 `2.0.0b2` is intentionally scoped:

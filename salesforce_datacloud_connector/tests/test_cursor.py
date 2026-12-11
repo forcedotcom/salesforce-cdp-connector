@@ -500,6 +500,42 @@ def test_execute_unsupported_operations():
             cursor.execute(query)
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "/*x*/ DELETE FROM t",
+        "-- note\nUPDATE t SET a = 1",
+        "  /* a */ /* b */\n-- c\n  insert into t values (1)",
+    ],
+)
+def test_execute_unsupported_operations_behind_comments(query):
+    """Leading comments and whitespace do not hide DML/DDL from the client-side guard."""
+    client = create_mock_client()
+
+    with pytest.raises(NotSupportedError):
+        Cursor(client).execute(query)
+
+    client.execute_query.assert_not_called()
+
+
+@pytest.mark.parametrize("query", ["/* DELETE */ SELECT 1", "-- DROP TABLE t\nSELECT 1"])
+def test_execute_allows_select_with_dml_keyword_in_comment(query):
+    """A DML keyword inside a leading comment does not block a SELECT."""
+    client = create_mock_client()
+    client.execute_query.return_value = QueryResponse(
+        data=[[1]],
+        metadata=[ColumnMetadata(name="a", type="Integer")],
+        returned_rows=1,
+        status=QueryStatus(
+            query_id="q1", completion_status="ResultsProduced", progress=1.0, row_count=1, chunk_count=1
+        ),
+    )
+
+    Cursor(client).execute(query)
+
+    client.execute_query.assert_called_once()
+
+
 def test_fetchone():
     """Test fetchone() method."""
     client = create_mock_client()

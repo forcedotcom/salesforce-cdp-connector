@@ -238,6 +238,46 @@ def test_execute_query_settings_rejects_non_string_value():
         client.execute_query("SELECT 1", settings={"query_row_limit": 100})
 
 
+@pytest.mark.parametrize(
+    "defaults, per_call, expected",
+    [
+        ({"time_zone": "UTC", "lc_time": "en_US"}, {"time_zone": None}, {"lc_time": "en_US"}),
+        ({"time_zone": "UTC"}, {"lc_time": None}, {"time_zone": "UTC"}),
+        ({"time_zone": "UTC"}, {"timezone": "Asia/Tokyo"}, {"time_zone": "UTC", "timezone": "Asia/Tokyo"}),
+    ],
+)
+def test_merge_settings(defaults, per_call, expected):
+    """A per-call None drops a key for one call; other names pass through unchanged."""
+    client = DataCloudQueryClient(
+        tenant_endpoint="https://test.c360a.salesforce.com",
+        auth_token_getter=mock_token_getter,
+        query_settings=defaults,
+    )
+    assert client._merge_settings(per_call) == expected
+
+
+def test_merge_settings_rejects_none_in_connection_defaults():
+    client = DataCloudQueryClient(
+        tenant_endpoint="https://test.c360a.salesforce.com",
+        auth_token_getter=mock_token_getter,
+        query_settings={"time_zone": None},
+    )
+    with pytest.raises(ProgrammingError, match="must be a string"):
+        client._merge_settings(None)
+
+
+@pytest.mark.parametrize(
+    "settings", ["time_zone=UTC", [("time_zone", "UTC")], {1: "UTC"}, {b"time_zone": "UTC"}, [], "", False, 0]
+)
+def test_merge_settings_rejects_non_mapping_or_non_string_names(settings):
+    client = DataCloudQueryClient(
+        tenant_endpoint="https://test.c360a.salesforce.com",
+        auth_token_getter=mock_token_getter,
+    )
+    with pytest.raises(ProgrammingError):
+        client._merge_settings(settings)
+
+
 @responses.activate
 def test_named_parameters_translated_to_qmark_v3():
     """The driver advertises paramstyle='named', but v3 accepts only positional
