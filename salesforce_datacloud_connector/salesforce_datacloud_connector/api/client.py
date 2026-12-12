@@ -14,12 +14,13 @@ and always requests JSON.
 """
 
 import json
+import re
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import requests
 
-from ..exceptions import OperationalError, ProgrammingError, map_http_error_to_exception
+from ..exceptions import Error, OperationalError, ProgrammingError, map_http_error_to_exception
 from ..http_options import HttpOptions
 from .models import QueryResponse, QueryStatus
 from .param_encoding import encode_parameter
@@ -31,6 +32,34 @@ _ARROW_MEDIA_TYPE = "application/vnd.apache.arrow.stream"
 
 # SQLSTATE for failures the server did not describe (the JDBC driver uses the same code).
 _GENERIC_SQLSTATE = "HY000"
+
+# Longest slice of a malformed response body quoted in an error message.
+_BODY_EXCERPT_CHARS = 200
+
+
+def _body_excerpt(response: requests.Response) -> str:
+    """Short text excerpt of a response body for an error message: tags stripped, whitespace collapsed."""
+    content = response.content or b""
+    if not content:
+        return "<empty body>"
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"<binary body, {len(content)} bytes>"
+    if "\x00" in text:
+        return f"<binary body, {len(content)} bytes>"
+    text = " ".join(re.sub(r"<[^>]*>", " ", text).split())
+    if not text:
+        return "<no text in body>"
+    return text if len(text) <= _BODY_EXCERPT_CHARS else text[:_BODY_EXCERPT_CHARS] + "..."
+
+
+def _malformed_response(response: requests.Response, what: str, include_body: bool = True) -> OperationalError:
+    """Build the error for a successful (2xx) response that cannot be decoded; no headers or tokens are quoted."""
+    message = f"{what} (HTTP {response.status_code})"
+    if include_body:
+        message += f": {_body_excerpt(response)}"
+    return OperationalError(message, response.status_code)
 
 
 def build_user_agent(caller_user_agent: Optional[str] = None) -> str:
@@ -337,6 +366,26 @@ class DataCloudQueryClient:
         return query_id if isinstance(query_id, str) and query_id else None
 
     @staticmethod
+    def _arrow_from_response(response: requests.Response) -> QueryResponse:
+        """Parse an Arrow body; anything that is not a valid stream (HTML, truncated bytes, ...) is an OperationalError."""
+        try:
+            return QueryResponse.from_arrow_bytes(response.content)
+        except Error:
+            raise
+        except Exception as e:
+            raise _malformed_response(response, "Query response is not a valid Arrow stream") from e
+
+    @staticmethod
+    def _status_from_dict(data: Any, response: requests.Response) -> QueryStatus:
+        """Build a QueryStatus from decoded JSON, raising OperationalError if it is not a usable status object."""
+        if not isinstance(data, dict):
+            raise _malformed_response(response, "Query status is not a JSON object", include_body=False)
+        try:
+            return QueryStatus.from_dict(data)
+        except (AttributeError, TypeError) as e:
+            raise _malformed_response(response, "Query status has unexpected field types", include_body=False) from e
+
+    @staticmethod
     def _param_entry(value: Any) -> Dict[str, Any]:
         """Build one v3 parameter entry (JSON-string value + server type name)."""
         return encode_parameter(value)
@@ -485,7 +534,10 @@ class DataCloudQueryClient:
         if not status_header:
             raise OperationalError("Missing x-hyperdb-status header in query response")
 
-        status_data = json.loads(status_header)
+        try:
+            status_data = json.loads(status_header)
+        except ValueError as e:
+            raise _malformed_response(response, "x-hyperdb-status header is not valid JSON", include_body=False) from e
 
         # Parse response body. A zero-length Arrow body means Hyper hasn't produced
         # any rows yet (still running) rather than a malformed response -- unlike an
@@ -494,9 +546,9 @@ class DataCloudQueryClient:
         if not response.content:
             query_response = QueryResponse(data=[], metadata=[], returned_rows=0)
         else:
-            query_response = QueryResponse.from_arrow_bytes(response.content)
+            query_response = self._arrow_from_response(response)
 
-        query_response.status = QueryStatus.from_dict(status_data)
+        query_response.status = self._status_from_dict(status_data, response)
 
         return query_response
 
@@ -526,7 +578,11 @@ class DataCloudQueryClient:
         # Unlike execute_query's POST, this endpoint never sets x-hyperdb-status
         # (QueryV3Controller.getQueryStatusV3 returns the status as the JSON
         # body directly); parse the body instead of looking for the header.
-        return QueryStatus.from_dict(response.json())
+        try:
+            body = response.json()
+        except ValueError as e:
+            raise _malformed_response(response, "Query status response is not valid JSON") from e
+        return self._status_from_dict(body, response)
 
     def fetch_results(
         self,
@@ -566,7 +622,9 @@ class DataCloudQueryClient:
             # a parseable (even if empty) IPC stream.
             if not response.content:
                 return QueryResponse(data=[], metadata=[], returned_rows=0)
-            return QueryResponse.from_arrow_bytes(response.content)
+            return self._arrow_from_response(response)
+        except OperationalError:
+            raise
         except Exception as e:
             # Handle "Request out of range" gracefully (400 error)
             if "out of range" in str(e).lower():

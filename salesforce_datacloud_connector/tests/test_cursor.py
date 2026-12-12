@@ -1151,3 +1151,23 @@ def test_async_result_is_fetched_from_offset_zero_after_a_previous_result():
 
     assert client.fetch_results.call_args.kwargs["offset"] == 0
     assert cursor.fetchall() == [(i,) for i in range(5)]
+
+
+def test_execute_without_response_status_raises_operational_error():
+    """A response with no status must raise a DB-API error, not AttributeError."""
+    client = create_mock_client()
+    client.execute_query.return_value = QueryResponse(data=[], metadata=[], returned_rows=0, status=None)
+    cursor = Cursor(client)
+
+    with pytest.raises(OperationalError, match="status"):
+        cursor.execute("SELECT 1")
+
+    assert cursor.description is None
+    client.execute_query.return_value = QueryResponse(
+        data=[[1]],
+        metadata=[ColumnMetadata(name="x", type="integer")],
+        returned_rows=1,
+        status=QueryStatus(query_id="q1", completion_status="FINISHED", progress=1.0, row_count=1, chunk_count=1),
+    )
+    cursor.execute("SELECT 1")
+    assert cursor.rowcount == 1
