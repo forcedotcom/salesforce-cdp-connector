@@ -33,10 +33,10 @@ def _add_query_response():
 
 
 @responses.activate
-def test_connect_query_service_runs_a_query_with_context_headers_and_databases():
+def test_connect_local_runs_a_query_with_context_headers_and_databases():
     _add_query_response()
     dbs = [{"path": "/tmp/x.hyper", "alias": "x"}]
-    conn = sfdc.connect_query_service(ENDPOINT, TENANT, user_id="u1", dataspace="ds1", databases=dbs)
+    conn = sfdc.connect_local(ENDPOINT, TENANT, user_id="u1", dataspace="ds1", databases=dbs)
     cur = conn.cursor()
     cur.execute("select id from x.public.t")
 
@@ -54,7 +54,7 @@ def test_connect_query_service_runs_a_query_with_context_headers_and_databases()
 @responses.activate
 def test_databases_are_omitted_when_not_given_and_defaults_apply():
     _add_query_response()
-    conn = sfdc.connect_query_service(ENDPOINT + "/", TENANT)
+    conn = sfdc.connect_local(ENDPOINT + "/", TENANT)
     conn.cursor().execute("select 1")
 
     request = responses.calls[0].request
@@ -98,14 +98,14 @@ def test_connection_uses_the_given_client():
 
 
 def test_connection_closes_its_own_session_but_not_the_callers():
-    own = sfdc.connect_query_service(ENDPOINT, TENANT)
+    own = sfdc.connect_local(ENDPOINT, TENANT)
     own_session = own._client._http.session
     with patch.object(own_session, "close") as own_close:
         own.close()
     own_close.assert_called_once()
 
     mine = requests.Session()
-    conn = sfdc.connect_query_service(ENDPOINT, TENANT, http=HttpOptions(session=mine))
+    conn = sfdc.connect_local(ENDPOINT, TENANT, http=HttpOptions(session=mine))
     with patch.object(mine, "close") as mine_close:
         conn.close()
     mine_close.assert_not_called()

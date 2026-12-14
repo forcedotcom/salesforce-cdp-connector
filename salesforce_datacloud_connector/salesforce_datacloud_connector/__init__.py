@@ -79,7 +79,7 @@ from .api.protocol import QueryClient
 from .api.query_service_client import QueryServiceClient
 
 
-def connect_query_service(
+def connect_local(
     endpoint: str,
     tenant_id: str,
     *,
@@ -333,7 +333,7 @@ __all__ = [
     "paramstyle",
     # Connection factory
     "connect",
-    "connect_query_service",
+    "connect_local",
     "Connection",
     "QueryClient",
     "QueryServiceClient",
