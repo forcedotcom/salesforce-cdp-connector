@@ -75,6 +75,47 @@ from .auth.oauth import (
 from .http_options import HttpOptions
 from .auth.direct_token import DirectCdpTokenProvider
 from .auth.token_exchanger import DataCloudTokenExchanger
+from .api.protocol import QueryClient
+from .api.query_service_client import QueryServiceClient
+
+
+def connect_query_service(
+    endpoint: str,
+    tenant_id: str,
+    *,
+    user_id: str = "tester",
+    dataspace: Optional[str] = None,
+    databases: Optional[list] = None,
+    workload: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    query_settings: Optional[Dict[str, str]] = None,
+    http: Optional[HttpOptions] = None,
+) -> Connection:
+    """
+    Connect to a Query Service reached directly, with no login or gateway.
+
+    For a Query Service running locally (e.g. in front of a local hyperd) that
+    trusts the tenant and user headers instead of a bearer token.
+
+    Args:
+        endpoint: Base URL with an explicit scheme, e.g. "http://localhost:8080"
+        tenant_id: Tenant id, e.g. "a360/<env>/<uuid>"
+        user_id: User id sent with each request (default "tester")
+        dataspace: Data space name (default "default")
+        databases: Databases to attach to Hyper, e.g. [{"path": "/tmp/x.hyper", "alias": "x"}]
+    """
+    client = QueryServiceClient(
+        endpoint,
+        tenant_id,
+        user_id,
+        databases,
+        dataspace=dataspace,
+        workload=workload,
+        user_agent=user_agent,
+        query_settings=query_settings,
+        http=http,
+    )
+    return Connection(client=client, dataspace=dataspace, workload=workload, user_agent=user_agent)
 
 
 def _check_header_option(name: str, value: Optional[str]) -> None:
@@ -292,7 +333,10 @@ __all__ = [
     "paramstyle",
     # Connection factory
     "connect",
+    "connect_query_service",
     "Connection",
+    "QueryClient",
+    "QueryServiceClient",
     # Exceptions
     "Error",
     "Warning",

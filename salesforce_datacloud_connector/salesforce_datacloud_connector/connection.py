@@ -8,6 +8,7 @@ import weakref
 from typing import Dict, List, Optional
 
 from .api.client import DataCloudQueryClient
+from .api.protocol import QueryClient
 from .cursor import Cursor
 from .exceptions import InterfaceError, ProgrammingError
 from .http_options import HttpOptions
@@ -24,18 +25,20 @@ class Connection:
 
     def __init__(
         self,
-        token_provider,  # Type: DataCloudTokenExchanger (import avoided for circular dep)
+        token_provider=None,  # Type: DataCloudTokenExchanger (import avoided for circular dep)
         dataspace: Optional[str] = None,
         workload: Optional[str] = None,
         user_agent: Optional[str] = None,
         query_settings: Optional[Dict[str, str]] = None,
         http: Optional[HttpOptions] = None,
+        client: Optional[QueryClient] = None,
     ):
         """
         Initialize connection.
 
         Args:
-            token_provider: DataCloudTokenExchanger instance (wraps core authenticator)
+            token_provider: DataCloudTokenExchanger instance (wraps core authenticator).
+                Not needed when a ready-made client is passed.
             dataspace: Data space name (default: "default")
             workload: Optional workload name for logging/debugging
             user_agent: Optional caller identifier appended to the driver's
@@ -45,6 +48,8 @@ class Connection:
                 https://tableau.github.io/hyper-db/docs/hyper-api/connection#connection-settings
             http: Transport options (session, timeout, TLS verification, proxies)
                 for query requests
+            client: A ready-made QueryClient (e.g. QueryServiceClient). When given,
+                token_provider and http are not used.
 
         Note: Use the connect() factory function instead of instantiating directly.
         """
@@ -56,17 +61,20 @@ class Connection:
         # Cursors handed out by this connection, so close() can invalidate them.
         self._cursors: "weakref.WeakSet[Cursor]" = weakref.WeakSet()
 
-        # Create API client with v3 parameters
-        self._client = DataCloudQueryClient(
-            tenant_endpoint=token_provider.get_tenant_endpoint(),
-            auth_token_getter=token_provider.get_cdp_token,
-            on_unauthorized=token_provider.invalidate_token,
-            http=http,
-            dataspace=dataspace,
-            workload=workload,
-            user_agent=user_agent,
-            query_settings=query_settings,
-        )
+        if client is None:
+            if token_provider is None:
+                raise ValueError("Connection needs a token_provider or a client")
+            client = DataCloudQueryClient(
+                tenant_endpoint=token_provider.get_tenant_endpoint(),
+                auth_token_getter=token_provider.get_cdp_token,
+                on_unauthorized=token_provider.invalidate_token,
+                http=http,
+                dataspace=dataspace,
+                workload=workload,
+                user_agent=user_agent,
+                query_settings=query_settings,
+            )
+        self._client = client
 
     def _check_closed(self):
         """Raise InterfaceError if connection is closed."""
@@ -104,8 +112,8 @@ class Connection:
         for cursor in list(self._cursors):
             cursor.close()
         self._cursors.clear()
-        http = self._client._http
-        if http.owns_session:
+        http = getattr(self._client, "_http", None)
+        if http is not None and http.owns_session:
             http.session.close()
 
     def commit(self):
