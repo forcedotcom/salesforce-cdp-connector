@@ -7,10 +7,11 @@ The Connection class manages the database connection and creates cursors.
 import weakref
 from typing import Dict, List, Optional
 
+from ._arrow import ArrowBatchReader
 from .api.client import DataCloudQueryClient
-from .api.protocol import QueryClient
-from .cursor import Cursor
-from .exceptions import InterfaceError, ProgrammingError
+from .api.protocol import ArrowQueryClient, QueryClient
+from .cursor import Cursor, check_sql_operation
+from .exceptions import InterfaceError, NotSupportedError, ProgrammingError
 from .http_options import HttpOptions
 from .metadata import DataCloudTable
 
@@ -60,6 +61,7 @@ class Connection:
         self._closed = False
         # Cursors handed out by this connection, so close() can invalidate them.
         self._cursors: "weakref.WeakSet[Cursor]" = weakref.WeakSet()
+        self._arrow_readers: "weakref.WeakSet[ArrowBatchReader]" = weakref.WeakSet()
 
         if client is None:
             if token_provider is None:
@@ -96,6 +98,23 @@ class Connection:
         self._cursors.add(cursor)
         return cursor
 
+    def execute_arrow_query(self, operation: str, parameters=None, *, settings=None) -> ArrowBatchReader:
+        """Execute read-only SQL and return a context-managed iterator of Arrow batches.
+
+        Buffers retain Arrow types and are never converted to Python rows.
+        Named parameters and query settings behave as with Cursor.execute().
+        The call waits for query completion; iteration fetches any remaining
+        pages. Draining the reader receives all rows into the client.
+        """
+        self._check_closed()
+        check_sql_operation(operation)
+        if not isinstance(self._client, ArrowQueryClient):
+            raise NotSupportedError("This query client does not support Arrow batch retrieval")
+        response = self._client.execute_arrow_query(operation, parameters, settings=settings)
+        reader = ArrowBatchReader(self._client, response)
+        self._arrow_readers.add(reader)
+        return reader
+
     def close(self):
         """
         Close the connection.
@@ -112,6 +131,9 @@ class Connection:
         for cursor in list(self._cursors):
             cursor.close()
         self._cursors.clear()
+        for reader in list(self._arrow_readers):
+            reader.close()
+        self._arrow_readers.clear()
         http = getattr(self._client, "_http", None)
         if http is not None and http.owns_session:
             http.session.close()

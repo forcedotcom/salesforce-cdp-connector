@@ -119,6 +119,30 @@ with sfdc.connect(...) as conn:
         print(f"Total accounts: {count}")
 ```
 
+## Arrow batch queries (development branch)
+
+For columnar consumers, `Connection.execute_arrow_query()` returns an
+`ArrowBatchReader` instead of materializing Python rows:
+
+```python
+with conn.execute_arrow_query("SELECT :value AS value", {"value": 7}) as results:
+    for batch in results:
+        # A nanoarrow struct Array: one record batch, with Arrow types intact.
+        consume_arrow_batch(batch)
+```
+
+The batches implement the Arrow C Data interface. For example, optional
+PyArrow consumers can import a batch with `pyarrow.array(batch)` without
+converting its values to Python objects. Retained batches remain valid after
+the reader or connection closes. Use the reader's context manager when
+stopping early to release unread buffers.
+
+The call waits for query completion; iteration fetches all remaining pages.
+Each HTTP response is buffered and decoded as Arrow IPC before its batches
+are yielded. This API does not incrementally stream a response from the
+network. `Cursor.fetchall()` continues to return Python tuples for DB-API
+callers. Named parameters and query settings work with both APIs.
+
 ## Authentication
 
 The connector ships five auth flows, all driven through `sfdc.connect(...)`
