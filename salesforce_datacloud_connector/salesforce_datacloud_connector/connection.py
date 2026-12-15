@@ -7,9 +7,11 @@ The Connection class manages the database connection and creates cursors.
 import weakref
 from typing import Dict, List, Optional
 
+from ._arrow import ArrowBatchReader
 from .api.client import DataCloudQueryClient
-from .cursor import Cursor
-from .exceptions import InterfaceError, ProgrammingError
+from .api.protocol import ArrowQueryClient, QueryClient
+from .cursor import Cursor, check_sql_operation
+from .exceptions import InterfaceError, NotSupportedError, ProgrammingError
 from .http_options import HttpOptions
 from .metadata import DataCloudTable
 
@@ -24,18 +26,20 @@ class Connection:
 
     def __init__(
         self,
-        token_provider,  # Type: DataCloudTokenExchanger (import avoided for circular dep)
+        token_provider=None,  # Type: DataCloudTokenExchanger (import avoided for circular dep)
         dataspace: Optional[str] = None,
         workload: Optional[str] = None,
         user_agent: Optional[str] = None,
         query_settings: Optional[Dict[str, str]] = None,
         http: Optional[HttpOptions] = None,
+        client: Optional[QueryClient] = None,
     ):
         """
         Initialize connection.
 
         Args:
-            token_provider: DataCloudTokenExchanger instance (wraps core authenticator)
+            token_provider: DataCloudTokenExchanger instance (wraps core authenticator).
+                Not needed when a ready-made client is passed.
             dataspace: Data space name (default: "default")
             workload: Optional workload name for logging/debugging
             user_agent: Optional caller identifier appended to the driver's
@@ -45,6 +49,8 @@ class Connection:
                 https://tableau.github.io/hyper-db/docs/hyper-api/connection#connection-settings
             http: Transport options (session, timeout, TLS verification, proxies)
                 for query requests
+            client: A ready-made QueryClient (e.g. LocalClient). When given,
+                token_provider and http are not used.
 
         Note: Use the connect() factory function instead of instantiating directly.
         """
@@ -55,18 +61,22 @@ class Connection:
         self._closed = False
         # Cursors handed out by this connection, so close() can invalidate them.
         self._cursors: "weakref.WeakSet[Cursor]" = weakref.WeakSet()
+        self._arrow_readers: "weakref.WeakSet[ArrowBatchReader]" = weakref.WeakSet()
 
-        # Create API client with v3 parameters
-        self._client = DataCloudQueryClient(
-            tenant_endpoint=token_provider.get_tenant_endpoint(),
-            auth_token_getter=token_provider.get_cdp_token,
-            on_unauthorized=token_provider.invalidate_token,
-            http=http,
-            dataspace=dataspace,
-            workload=workload,
-            user_agent=user_agent,
-            query_settings=query_settings,
-        )
+        if client is None:
+            if token_provider is None:
+                raise ValueError("Connection needs a token_provider or a client")
+            client = DataCloudQueryClient(
+                tenant_endpoint=token_provider.get_tenant_endpoint(),
+                auth_token_getter=token_provider.get_cdp_token,
+                on_unauthorized=token_provider.invalidate_token,
+                http=http,
+                dataspace=dataspace,
+                workload=workload,
+                user_agent=user_agent,
+                query_settings=query_settings,
+            )
+        self._client = client
 
     def _check_closed(self):
         """Raise InterfaceError if connection is closed."""
@@ -88,6 +98,23 @@ class Connection:
         self._cursors.add(cursor)
         return cursor
 
+    def execute_arrow_query(self, operation: str, parameters=None, *, settings=None) -> ArrowBatchReader:
+        """Execute read-only SQL and return a context-managed iterator of Arrow batches.
+
+        Buffers retain Arrow types and are never converted to Python rows.
+        Named parameters and query settings behave as with Cursor.execute().
+        The call waits for query completion; iteration fetches any remaining
+        pages. Draining the reader receives all rows into the client.
+        """
+        self._check_closed()
+        check_sql_operation(operation)
+        if not isinstance(self._client, ArrowQueryClient):
+            raise NotSupportedError("This query client does not support Arrow batch retrieval")
+        response = self._client.execute_arrow_query(operation, parameters, settings=settings)
+        reader = ArrowBatchReader(self._client, response)
+        self._arrow_readers.add(reader)
+        return reader
+
     def close(self):
         """
         Close the connection.
@@ -104,8 +131,11 @@ class Connection:
         for cursor in list(self._cursors):
             cursor.close()
         self._cursors.clear()
-        http = self._client._http
-        if http.owns_session:
+        for reader in list(self._arrow_readers):
+            reader.close()
+        self._arrow_readers.clear()
+        http = getattr(self._client, "_http", None)
+        if http is not None and http.owns_session:
             http.session.close()
 
     def commit(self):
