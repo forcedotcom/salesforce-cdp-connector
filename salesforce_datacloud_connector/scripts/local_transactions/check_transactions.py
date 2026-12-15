@@ -101,6 +101,7 @@ class Reply:
     status: Dict[str, Any]  # the x-hyperdb-status header
     body: Any  # parsed JSON body, or None
     size: int  # body bytes
+    headers: Dict[str, str]  # all response headers
 
     @classmethod
     def of(cls, response: requests.Response) -> "Reply":
@@ -114,7 +115,13 @@ class Reply:
                 body = response.json()
             except ValueError:
                 pass
-        return cls(response.status_code, status if isinstance(status, dict) else {}, body, len(response.content))
+        return cls(
+            response.status_code,
+            status if isinstance(status, dict) else {},
+            body,
+            len(response.content),
+            dict(response.headers),
+        )
 
     @property
     def token(self) -> Optional[str]:
@@ -371,13 +378,42 @@ def wire_checks(w: Wire, r: Report, run_id: str) -> None:
         r.info("W11", "COMMIT of an aborted transaction (the driver rolls back instead)", commit.short())
 
     def w12() -> None:
-        reply = w.post(f"SELECT * FROM missing_{run_id}", accept=ARROW)
-        has_error = bool(reply.status.get("error")) or reply.size > 0
+        # Error codes do not reach the driver. Observed so far:
+        #
+        # - The driver reads a failure from the "error" object of x-hyperdb-status
+        #   ({"error": SQLSTATE, "message": ..., "details": ...}) and never reads the body.
+        #   It asks for Arrow on every query.
+        # - hyperd never puts that object in the header. On every error x-hyperdb-status is
+        #   {"queryId": null, "completionStatus": "ERROR", ...} with all other fields null,
+        #   whatever the Accept. No other header names the error: an error response has
+        #   only Server, Content-Type, Content-Length and x-hyperdb-status.
+        # - The SQLSTATE and message are only in the body, and only with
+        #   Accept: application/json. With an Arrow Accept the body is empty
+        #   (Content-Length: 0).
+        #
+        # This held for 42P01, 25P02, 08003, 22023 (all HTTP 400) and 0A000 (HTTP 501). It
+        # also held for a 22012 raised at row 900,000 of 1,000,000: the server finishes
+        # the query before it answers, so an error never arrives part way through a stream.
+        #
+        # So the driver gets only the HTTP status. It raises SQLSTATE HY000 and picks the
+        # class from the status (400 → ProgrammingError). D4b and D9b are GAPs for this
+        # reason. A lost transaction (08003) then cannot be told apart from bad SQL.
+        sql = f"SELECT * FROM missing_{run_id}"
+        arrow = w.post(sql, accept=ARROW)
+        named = sorted(name for name, value in arrow.headers.items() if "42P01" in value)
         r.gap(
             "W12",
-            "error responses to an Arrow Accept carry the error",
-            has_error,
-            f"HTTP {reply.http}, {reply.size} body bytes, status={json.dumps(reply.status)[:90]}",
+            "an error answered with an Arrow Accept carries its SQLSTATE (42P01), in a header or the body",
+            bool(named) or arrow.size > 0,
+            f"HTTP {arrow.http}, {arrow.size} body bytes, headers: {', '.join(sorted(arrow.headers))}",
+        )
+        plain = w.post(sql)
+        error = plain.status.get("error")
+        r.gap(
+            "W12b",
+            "x-hyperdb-status carries the error object the driver reads",
+            isinstance(error, dict) and error.get("error") == "42P01",
+            f"status={json.dumps(plain.status)[:70]}; JSON body: {plain.short()}",
         )
 
     def w13() -> None:
@@ -517,6 +553,7 @@ def driver_checks(
         cursor = conn.cursor()
         failed = raises(lambda: rows(cursor, f"SELECT * FROM {marker}"))
         r.check("D4", "a failing statement raises", failed is not None, describe(failed))
+        # GAP while the server leaves the error out of x-hyperdb-status (see W12).
         r.gap(
             "D4b",
             "its SQLSTATE reaches the caller (42P01)",
@@ -614,6 +651,7 @@ def driver_checks(
         r.check(
             "D9", "after a server restart the transaction's next statement fails", failed is not None, describe(failed)
         )
+        # The server answers 08003, but the driver sees only HTTP 400 (see W12).
         r.gap(
             "D9b",
             "...with OperationalError 08003 (the transaction does not exist)",
