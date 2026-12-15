@@ -74,3 +74,21 @@ database files (`42501`).
 | `SKIP` | Not run, with the reason. |
 
 Exit status 2 means no server answered at `--url`.
+
+## Known gaps
+
+These `GAP` lines have shown up so far:
+
+- **W12, W12b, D4b, D9b: error codes do not reach the driver.**
+  - The driver reads a failure from the `error` object of `x-hyperdb-status`.
+  - hyperd leaves that object out. The status is only
+    `"completionStatus":"ERROR"`, with the other fields null.
+  - The SQLSTATE and message come only in the body, and only with
+    `Accept: application/json`.
+  - The driver asks for Arrow on every query. With Arrow the body is empty
+    and no header names the error.
+  - So the driver raises SQLSTATE `HY000` and picks the exception class from the
+    HTTP status. A lost transaction (`08003`) looks like bad SQL
+    (`ProgrammingError`).
+- **W13: `GET /v3/query/{id}` returns `501`.** Status polling is not
+  implemented.
