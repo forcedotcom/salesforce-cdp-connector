@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import requests
 
+from .._arrow import ArrowQueryResponse
 from ..exceptions import Error, OperationalError, ProgrammingError, map_http_error_to_exception
 from ..http_options import HttpOptions
 from .models import QueryResponse, QueryStatus
@@ -380,6 +381,16 @@ class DataCloudQueryClient:
             raise _malformed_response(response, "Query response is not a valid Arrow stream") from e
 
     @staticmethod
+    def _arrow_batches_from_response(response: requests.Response) -> ArrowQueryResponse:
+        """Parse Arrow buffers using the same malformed-response contract as row retrieval."""
+        try:
+            return ArrowQueryResponse.from_arrow_bytes(response.content)
+        except Error:
+            raise
+        except Exception as error:
+            raise _malformed_response(response, "Query response is not a valid Arrow stream") from error
+
+    @staticmethod
     def _status_from_dict(data: Any, response: requests.Response) -> QueryStatus:
         """Build a QueryStatus from decoded JSON, raising OperationalError if it is not a usable status object."""
         if not isinstance(data, dict):
@@ -509,6 +520,13 @@ class DataCloudQueryClient:
             ProgrammingError: For SQL syntax errors (400) or an invalid setting
             OperationalError: For auth/network failures (401, 403, 500+)
         """
+        return self._execute_query(sql, parameters, settings)
+
+    def execute_arrow_query(self, sql, parameters=None, settings=None) -> ArrowQueryResponse:
+        """Execute a query while retaining Arrow buffers instead of Python rows."""
+        return self._execute_query(sql, parameters, settings, arrow_batches=True)
+
+    def _execute_query(self, sql, parameters, settings, *, arrow_batches=False):
         # v3 accepts only positional (qmark) parameters; rewrite any :name
         # placeholders and build the positional array in SQL order.
         sql, sql_params = self._bind_parameters(sql, parameters)
@@ -549,12 +567,15 @@ class DataCloudQueryClient:
         # any rows yet (still running) rather than a malformed response -- unlike an
         # empty-but-valid IPC stream (schema message present, zero rows), which
         # from_arrow_bytes handles on its own.
-        if not response.content:
+        status = self._status_from_dict(status_data, response)
+        if arrow_batches:
+            query_response = self._arrow_batches_from_response(response) if response.content else ArrowQueryResponse()
+        elif not response.content:
             query_response = QueryResponse(data=[], metadata=[], returned_rows=0)
         else:
             query_response = self._arrow_from_response(response)
 
-        query_response.status = self._status_from_dict(status_data, response)
+        query_response.status = status
 
         return query_response
 
@@ -613,6 +634,13 @@ class DataCloudQueryClient:
             ProgrammingError: If offset is out of range (400)
             OperationalError: For network failures
         """
+        return self._fetch_results(query_id, offset, row_limit)
+
+    def fetch_arrow_results(self, query_id: str, offset: int = 0, row_limit: int = 1000000) -> ArrowQueryResponse:
+        """Fetch a result page without materializing Python rows."""
+        return self._fetch_results(query_id, offset, row_limit, arrow_batches=True)
+
+    def _fetch_results(self, query_id, offset, row_limit, *, arrow_batches=False):
         url = f"{self._base_url}/{query_id}/rows"
         params = {
             "offset": offset,
@@ -627,15 +655,15 @@ class DataCloudQueryClient:
             # part yet still comes back 200 with an empty body rather than
             # a parseable (even if empty) IPC stream.
             if not response.content:
-                return QueryResponse(data=[], metadata=[], returned_rows=0)
-            return self._arrow_from_response(response)
+                return ArrowQueryResponse() if arrow_batches else QueryResponse(data=[], metadata=[], returned_rows=0)
+            return self._arrow_batches_from_response(response) if arrow_batches else self._arrow_from_response(response)
         except OperationalError:
             raise
         except Exception as e:
             # Handle "Request out of range" gracefully (400 error)
             if "out of range" in str(e).lower():
                 # Return empty response
-                return QueryResponse(data=[], metadata=[], returned_rows=0)
+                return ArrowQueryResponse() if arrow_batches else QueryResponse(data=[], metadata=[], returned_rows=0)
             raise
 
     def cancel_query(self, query_id: str):
