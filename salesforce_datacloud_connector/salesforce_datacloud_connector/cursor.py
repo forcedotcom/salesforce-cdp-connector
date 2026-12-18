@@ -17,18 +17,6 @@ from .types import build_description_tuple, convert_datacloud_value
 _LEADING_NOISE = re.compile(r"(?:\s+|/\*.*?\*/|--[^\n]*)*", re.DOTALL)
 
 
-def check_sql_operation(operation):
-    """Validate SQL input and the driver's V1 read-only statement restriction."""
-    if not isinstance(operation, str):
-        raise ProgrammingError(f"SQL must be a string, got {type(operation).__name__}")
-
-    operation_upper = _LEADING_NOISE.sub("", operation, count=1).upper()
-    if any(
-        operation_upper.startswith(cmd) for cmd in ("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE")
-    ):
-        raise NotSupportedError("V1 driver is read-only. DML/DDL operations are not supported.")
-
-
 class Cursor:
     """
     DB-API 2.0 Cursor for executing queries and fetching results.
@@ -215,7 +203,18 @@ class Cursor:
         # leaves no readable result and an async result is fetched from offset 0.
         self._reset_result()
 
-        check_sql_operation(operation)
+        # A non-string query (None, int, bytes, ...) is a caller error, like a blank
+        # query, and must not escape as AttributeError/TypeError from .strip() below.
+        if not isinstance(operation, str):
+            raise ProgrammingError(f"SQL must be a string, got {type(operation).__name__}")
+
+        # Check for unsupported operations (V1 is read-only)
+        operation_upper = _LEADING_NOISE.sub("", operation, count=1).upper()
+        if any(
+            operation_upper.startswith(cmd)
+            for cmd in ("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE")
+        ):
+            raise NotSupportedError("V1 driver is read-only. DML/DDL operations are not supported.")
 
         with self._cancel_lock:
             self._executing = True

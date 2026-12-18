@@ -57,7 +57,6 @@ from .metadata import DataCloudTable, Field
 
 # Import and expose query status structure (used by Cursor.get_query_status)
 from .api.models import QueryStatus
-from ._arrow import ArrowBatchReader
 
 # Import connection
 from .api.client import build_user_agent
@@ -367,7 +366,6 @@ __all__ = [
     "Field",
     # Query status structure
     "QueryStatus",
-    "ArrowBatchReader",
     # Authenticators (advanced usage)
     "UsernamePasswordAuthenticator",
     "JWTAuthenticator",
