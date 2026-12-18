@@ -28,7 +28,7 @@ Basic usage:
 import os
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
-from typing import Dict, Optional, Union
+from typing import Callable, Dict, Mapping, Optional, Union
 
 # DB-API 2.0 module globals
 apilevel = "2.0"  # DB-API specification version
@@ -75,6 +75,8 @@ from .auth.oauth import (
 from .http_options import HttpOptions
 from .auth.direct_token import DirectCdpTokenProvider
 from .auth.token_exchanger import DataCloudTokenExchanger
+from .api.protocol import QueryClient
+from .api.local_client import LocalClient
 
 
 def _check_header_option(name: str, value: Optional[str]) -> None:
@@ -104,6 +106,8 @@ def connect(
     cdp_token: Optional[str] = None,
     tenant_endpoint: Optional[str] = None,
     timeout: float = HttpOptions.DEFAULT_TIMEOUT_SECONDS,
+    headers: Union[Mapping[str, str], Callable[[], Mapping[str, str]], None] = None,
+    databases: Optional[list] = None,
 ) -> Connection:
     """
     Create a connection to Salesforce Data Cloud.
@@ -116,7 +120,9 @@ def connect(
         login_url: Salesforce login URL (default: "https://login.salesforce.com")
                   Use "https://test.salesforce.com" for sandboxes
         auth_type: Authentication type - "username_password", "jwt", "refresh_token",
-                   "client_credentials", "sf_cli", or "cdp_token"
+                   "client_credentials", "sf_cli", "cdp_token", or "none" (an endpoint
+                   you run yourself that needs no login; see tenant_endpoint, headers
+                   and databases)
         username: Salesforce username (required for username_password and jwt)
         password: Salesforce password (required for username_password)
         client_id: Connected app client ID (required for all auth types except sf_cli)
@@ -133,7 +139,15 @@ def connect(
                    the token cannot be refreshed, so once it expires the
                    connection fails and a new one must be created.
         tenant_endpoint: Data Cloud tenant endpoint for the cdp_token auth type
-                   (e.g. "tenant.c360a.salesforce.com"; scheme optional).
+                   (e.g. "tenant.c360a.salesforce.com"; scheme optional). For the
+                   "none" auth type it is the base URL of your own /v3/query
+                   endpoint, with an explicit scheme (e.g. "http://localhost:8080").
+        headers: "none" auth type only. Request context headers such as ctx-tenant-id,
+            ctx-user-id, the governance and x-b3-* tracing headers. A mapping is sent
+            with every request; a callable returning a mapping is invoked for every
+            request, so per-query values can come from a contextvars.ContextVar.
+        databases: "none" auth type only. Databases to attach, e.g.
+            [{"path": "/data/a.hyper", "alias": "a"}].
         user_agent: Optional caller identifier appended to the driver's
                     User-Agent header (e.g. "my-app/1.0"). The header sent is
                     "salesforce-cdp-connector/{version} {user_agent}".
@@ -194,6 +208,41 @@ def connect(
     http = HttpOptions(timeout=timeout)
     # Token requests identify the driver the same way query requests do.
     http.session.headers["User-Agent"] = build_user_agent(user_agent)
+
+    # An endpoint you run yourself: no login, no token exchange, never inferred from missing credentials.
+    if auth_type == "none":
+        if not tenant_endpoint:
+            raise ValueError("none auth requires: tenant_endpoint (a base URL with an explicit scheme)")
+        extra = [
+            name
+            for name, value in (
+                ("username", username),
+                ("password", password),
+                ("client_id", client_id),
+                ("client_secret", client_secret),
+                ("jwt_private_key", jwt_private_key),
+                ("refresh_token", refresh_token),
+                ("cdp_token", cdp_token),
+                ("target_org", target_org),
+            )
+            if value
+        ]
+        if extra:
+            raise ValueError(f"none auth takes no credentials, got: {', '.join(extra)}")
+        client = LocalClient(
+            tenant_endpoint,
+            databases,
+            headers=headers,
+            dataspace=dataspace,
+            workload=workload,
+            user_agent=user_agent,
+            query_settings=query_settings,
+            http=http,
+        )
+        return Connection(client=client, dataspace=dataspace, workload=workload, user_agent=user_agent)
+
+    if headers is not None or databases is not None:
+        raise ValueError('headers and databases are only used with auth_type="none"')
 
     # A pre-minted CDP token needs no authenticator or token exchange.
     if auth_type == "cdp_token":
@@ -263,7 +312,7 @@ def connect(
     else:
         raise ValueError(
             f"Invalid auth_type: {auth_type}. "
-            f"Must be 'username_password', 'jwt', 'refresh_token', 'client_credentials', 'sf_cli', or 'cdp_token'"
+            f"Must be 'username_password', 'jwt', 'refresh_token', 'client_credentials', 'sf_cli', 'cdp_token', or 'none'"
         )
 
     # Wrap authenticator in token exchanger for CDP token + tenant endpoint
@@ -293,6 +342,8 @@ __all__ = [
     # Connection factory
     "connect",
     "Connection",
+    "QueryClient",
+    "LocalClient",
     # Exceptions
     "Error",
     "Warning",

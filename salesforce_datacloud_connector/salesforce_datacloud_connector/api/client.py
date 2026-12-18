@@ -140,6 +140,10 @@ class DataCloudQueryClient:
         self.default_settings: Dict[str, str] = dict(query_settings) if query_settings else {}
         self._base_url = f"{self.tenant_endpoint}/api/v3/query"
 
+    def _extra_body(self) -> Dict[str, Any]:
+        """Extra fields for the execute_query request body; subclasses override."""
+        return {}
+
     def _build_user_agent(self) -> str:
         return build_user_agent(self.user_agent)
 
@@ -521,6 +525,8 @@ class DataCloudQueryClient:
 
         if merged_settings:
             request_body["settings"] = merged_settings
+
+        request_body.update(self._extra_body())
 
         response = self._make_request("POST", self._base_url, json_data=request_body, accept=_ARROW_MEDIA_TYPE)
 
