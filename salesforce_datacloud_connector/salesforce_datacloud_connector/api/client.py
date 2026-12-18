@@ -29,6 +29,10 @@ from .sql_params import pick_name, rewrite_named_parameters
 
 _JSON_MEDIA_TYPE = "application/json"
 _ARROW_MEDIA_TYPE = "application/vnd.apache.arrow.stream"
+# Hyper transactions: the query setting that opts a request in, and the header that
+# routes a request to the node holding its transaction.
+SESSION_SUPPORT_SETTING = "v3_session_support"
+SESSION_ROUTING_HEADER = "x-hyperdb-query-id"
 
 
 # SQLSTATE for failures the server did not describe (the JDBC driver uses the same code).
@@ -182,6 +186,7 @@ class DataCloudQueryClient:
         retry_count: int = 0,
         accept: Optional[str] = None,
         auth_refreshed: bool = False,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> requests.Response:
         """
         Make an HTTP request with retry logic.
@@ -201,6 +206,8 @@ class DataCloudQueryClient:
             accept: Accept header value. Defaults to JSON when omitted; pass
                 the client's Arrow media type explicitly for the data-bearing
                 endpoints (execute_query, fetch_results).
+            extra_headers: Headers for this request only, applied over the
+                client's headers (e.g. the transaction routing header).
 
         Returns:
             Response object
@@ -209,10 +216,13 @@ class DataCloudQueryClient:
             Exception: If request fails after all retries
         """
         try:
+            headers = self._get_headers(accept=accept or _JSON_MEDIA_TYPE)
+            if extra_headers:
+                headers.update(extra_headers)
             response = self._http.session.request(
                 method=method,
                 url=url,
-                headers=self._get_headers(accept=accept or _JSON_MEDIA_TYPE),
+                headers=headers,
                 params=params,
                 json=json_data,
                 timeout=self._http.timeout,
@@ -231,6 +241,7 @@ class DataCloudQueryClient:
                         retry_count,
                         accept,
                         auth_refreshed=True,
+                        extra_headers=extra_headers,
                     )
 
                 # Don't retry client errors (4xx except 429)
@@ -249,6 +260,7 @@ class DataCloudQueryClient:
                         retry_count + 1,
                         accept,
                         auth_refreshed,
+                        extra_headers,
                     )
 
                 # All retries exhausted
@@ -268,6 +280,7 @@ class DataCloudQueryClient:
                     retry_count + 1,
                     accept,
                     auth_refreshed,
+                    extra_headers,
                 )
             raise OperationalError(f"Request failed: {e}") from e
 
@@ -502,6 +515,8 @@ class DataCloudQueryClient:
         sql: str,
         parameters: Optional[Dict[str, Any]] = None,
         settings: Optional[Dict[str, str]] = None,
+        *,
+        session_token: Optional[str] = None,
     ) -> QueryResponse:
         """
         Execute a SQL query via POST /api/v3/query.
@@ -512,6 +527,9 @@ class DataCloudQueryClient:
             settings: Per-call query settings (e.g. {"time_zone": "UTC"}), merged
                 over the connection-level defaults; per-call wins on collision.
                 A value of None drops that setting for this call.
+            session_token: Run the statement in the transaction this token
+                identifies (see TransactionalQueryClient). The final status
+                carries the token to use next, or none once the block ended.
 
         Returns:
             QueryResponse with initial results and status
@@ -520,18 +538,25 @@ class DataCloudQueryClient:
             ProgrammingError: For SQL syntax errors (400) or an invalid setting
             OperationalError: For auth/network failures (401, 403, 500+)
         """
-        return self._execute_query(sql, parameters, settings)
+        return self._execute_query(sql, parameters, settings, session_token=session_token)
 
-    def execute_arrow_query(self, sql, parameters=None, settings=None) -> ArrowQueryResponse:
+    def execute_arrow_query(
+        self, sql, parameters=None, settings=None, *, session_token: Optional[str] = None
+    ) -> ArrowQueryResponse:
         """Execute a query while retaining Arrow buffers instead of Python rows."""
-        return self._execute_query(sql, parameters, settings, arrow_batches=True)
+        return self._execute_query(sql, parameters, settings, arrow_batches=True, session_token=session_token)
 
-    def _execute_query(self, sql, parameters, settings, *, arrow_batches=False):
+    def _execute_query(
+        self, sql, parameters, settings, *, arrow_batches=False, session_token=None, session_support=False
+    ):
         # v3 accepts only positional (qmark) parameters; rewrite any :name
         # placeholders and build the positional array in SQL order.
         sql, sql_params = self._bind_parameters(sql, parameters)
 
         merged_settings = self._merge_settings(settings)
+        if session_support or session_token is not None:
+            # Opts the request in to transactions; implied by a session token.
+            merged_settings[SESSION_SUPPORT_SETTING] = "true"
 
         request_body = {
             "sql": sql,
@@ -546,7 +571,18 @@ class DataCloudQueryClient:
 
         request_body.update(self._extra_body())
 
-        response = self._make_request("POST", self._base_url, json_data=request_body, accept=_ARROW_MEDIA_TYPE)
+        extra_headers = None
+        if session_token is not None:
+            # Only this request carries the token; polling, fetch and cancel use
+            # the query id. Assumed until Hyper's HTTP API defines them:
+            # "sessionToken" is the JSON name of QueryParam.session_token, and
+            # the routing header carries the token itself.
+            request_body["sessionToken"] = session_token
+            extra_headers = {SESSION_ROUTING_HEADER: session_token}
+
+        response = self._make_request(
+            "POST", self._base_url, json_data=request_body, accept=_ARROW_MEDIA_TYPE, extra_headers=extra_headers
+        )
 
         # Parse status from x-hyperdb-status header (v3) first. The header carries
         # the queryId/rowCount/completionStatus the cursor relies on, and must be

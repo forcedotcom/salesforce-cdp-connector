@@ -6,27 +6,50 @@ The Cursor class executes queries and manages result retrieval.
 
 import re
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from .api.client import DataCloudQueryClient
 from .api.models import ColumnMetadata, QueryStatus
 from .exceptions import DataError, Error, InterfaceError, NotSupportedError, OperationalError, ProgrammingError
 from .types import build_description_tuple, convert_datacloud_value
 
+if TYPE_CHECKING:
+    from .connection import Connection
+
 # Leading whitespace and SQL comments, which the server ignores before the first keyword.
 _LEADING_NOISE = re.compile(r"(?:\s+|/\*.*?\*/|--[^\n]*)*", re.DOTALL)
+_FIRST_WORD = re.compile(r"[A-Za-z]+")
+
+_WRITE_COMMANDS = frozenset({"INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE"})
+# Connection owns transactions (autocommit, commit(), rollback()); SQL that opened or
+# ended one behind its back would leave the driver and the server out of step.
+_TRANSACTION_CONTROL = frozenset({"BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE"})
 
 
-def check_sql_operation(operation):
-    """Validate SQL input and the driver's V1 read-only statement restriction."""
+def check_sql_operation(operation, *, writable=False):
+    """Validate SQL input against what the query client allows.
+
+    A read-only client (the default) rejects DML/DDL. A writable client
+    (``supports_writes``) accepts it but rejects transaction-control SQL,
+    because Connection manages that client's transactions.
+    """
     if not isinstance(operation, str):
         raise ProgrammingError(f"SQL must be a string, got {type(operation).__name__}")
 
-    operation_upper = _LEADING_NOISE.sub("", operation, count=1).upper()
-    if any(
-        operation_upper.startswith(cmd) for cmd in ("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE")
-    ):
+    match = _FIRST_WORD.match(_LEADING_NOISE.sub("", operation, count=1))
+    keyword = match.group(0).upper() if match else ""
+    if writable:
+        if keyword in _TRANSACTION_CONTROL:
+            raise ProgrammingError(
+                f"{keyword} is not allowed in SQL; use Connection.autocommit, commit() and rollback() instead"
+            )
+    elif keyword in _WRITE_COMMANDS:
         raise NotSupportedError("V1 driver is read-only. DML/DDL operations are not supported.")
+
+
+def client_supports_writes(client) -> bool:
+    """True only for a client that declares ``supports_writes = True`` (a Mock's auto-attribute does not count)."""
+    return getattr(client, "supports_writes", False) is True
 
 
 class Cursor:
@@ -40,14 +63,17 @@ class Cursor:
     # Cursor attributes per DB-API 2.0
     arraysize = 1  # Default number of rows to fetch with fetchmany()
 
-    def __init__(self, client: DataCloudQueryClient):
+    def __init__(self, client: DataCloudQueryClient, connection: Optional["Connection"] = None):
         """
         Initialize cursor.
 
         Args:
             client: API client for executing queries
+            connection: The Connection that created the cursor (DB-API's optional
+                ``cursor.connection``). Statements run in its open transaction.
         """
         self._client = client
+        self.connection = connection
         self._query_id: Optional[str] = None
         self._metadata: List[ColumnMetadata] = []
         self._buffer: List[List[Any]] = []  # Current chunk buffer
@@ -205,9 +231,12 @@ class Cursor:
             Self (allows chaining)
 
         Raises:
-            ProgrammingError: For SQL syntax errors, or if operation is not a string
-            NotSupportedError: For unsupported operations (DML/DDL in V1)
+            ProgrammingError: For SQL syntax errors, if operation is not a string,
+                or for transaction-control SQL on a writable client
+            NotSupportedError: For DML/DDL on a read-only client
             InterfaceError: If cursor is closed
+            InternalError: If the connection's transaction already failed
+                (SQLSTATE 25P02); call Connection.rollback()
         """
         self._check_closed()
 
@@ -215,7 +244,7 @@ class Cursor:
         # leaves no readable result and an async result is fetched from offset 0.
         self._reset_result()
 
-        check_sql_operation(operation)
+        check_sql_operation(operation, writable=client_supports_writes(self._client))
 
         with self._cancel_lock:
             self._executing = True
@@ -230,7 +259,23 @@ class Cursor:
     def _run_query(
         self, operation: str, parameters: Optional[Dict[str, Any]], settings: Optional[Dict[str, Any]]
     ) -> "Cursor":
-        response = self._client.execute_query(operation, parameters, settings=settings)
+        if self.connection is None:
+            return self._run_statement(operation, parameters, settings, {})[0]
+        return self.connection._run_in_transaction(
+            lambda extra: self._run_statement(operation, parameters, settings, extra)
+        )
+
+    def _run_statement(
+        self,
+        operation: str,
+        parameters: Optional[Dict[str, Any]],
+        settings: Optional[Dict[str, Any]],
+        extra: Dict[str, str],
+    ) -> Tuple["Cursor", QueryStatus]:
+        # extra is {"session_token": ...} inside a transaction and {} otherwise, so
+        # a client without transaction support is called exactly as before. The
+        # final status is returned for the connection to take the next token from.
+        response = self._client.execute_query(operation, parameters, settings=settings, **extra)
         if response.status is None:
             raise OperationalError("Query response did not include a query status")
 
@@ -273,9 +318,14 @@ class Cursor:
             # Fetch first chunk
             self._fetch_next_chunk()
 
-        self._rowcount = self._total_row_count
+        if self._description is None and client_supports_writes(self._client):
+            # A statement without a result set (DML, DDL): the server's row count
+            # counts result rows, not rows affected, so report it as unknown.
+            self._rowcount = -1
+        else:
+            self._rowcount = self._total_row_count
 
-        return self
+        return self, self._query_status
 
     def executemany(self, operation: str, seq_of_parameters: List[Dict[str, Any]]):
         """

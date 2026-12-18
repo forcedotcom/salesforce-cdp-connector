@@ -5,12 +5,14 @@ import warnings
 from urllib.parse import urlsplit
 from typing import Any, Callable, Dict, List, Mapping, Optional, Union
 
-from ..exceptions import InterfaceError
-from .client import DataCloudQueryClient
+from ..exceptions import InterfaceError, OperationalError
+from .client import SESSION_ROUTING_HEADER, DataCloudQueryClient
+from .models import QueryStatus
 
 _HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 # Owned by the connector because they carry the wire protocol, so callers cannot replace them.
-_PROTECTED_HEADERS = frozenset({"accept", "content-type"})
+# The routing header too: a transactional request must carry exactly one.
+_PROTECTED_HEADERS = frozenset({"accept", "content-type", SESSION_ROUTING_HEADER})
 
 HeaderProvider = Callable[[], Mapping[str, str]]
 
@@ -55,10 +57,27 @@ class LocalClient(DataCloudQueryClient):
       per query (the acting user, trace ids) can come from request-scoped state such as
       a ``contextvars.ContextVar``.
 
-    They override the connector's defaults, except ``Accept`` and ``Content-Type``.
+    They override the connector's defaults, except ``Accept``, ``Content-Type`` and the
+    ``x-hyperdb-query-id`` routing header.
     These headers assert identity and the server trusts them, so use this client only
     with an endpoint you control; a warning is issued for a non-loopback ``http://`` URL.
+
+    The client accepts DML/DDL and implements TransactionalQueryClient with Hyper's
+    session-token contract, all over ``POST /v3/query``:
+
+    * every request in a transaction sets the query setting ``v3_session_support=true``;
+    * ``BEGIN`` opens a transaction, and its final status carries ``sessionToken``;
+    * later statements send that token as ``sessionToken`` in the body and as the
+      ``x-hyperdb-query-id`` routing header of that request only;
+    * each successful final status carries the token for the next statement, and none
+      once the block has ended (``COMMIT`` or ``ROLLBACK``).
+
+    The HTTP field name and the routing header value are assumed until Hyper's HTTP API
+    defines them; the server needs its transaction support enabled.
     """
+
+    # The client lets DML/DDL through; Connection manages its transactions.
+    supports_writes = True
 
     def __init__(
         self,
@@ -101,3 +120,49 @@ class LocalClient(DataCloudQueryClient):
 
     def _extra_body(self) -> Dict[str, Any]:
         return {"databases": self._databases} if self._databases else {}
+
+    def begin_transaction(self) -> str:
+        """Run BEGIN with session support on and return the session token it opens."""
+        status = self._run_transaction_control("BEGIN", session_support=True)
+        if status.session_token is None:
+            raise OperationalError(
+                "BEGIN returned no session token; the server may not have transaction support enabled"
+            )
+        return status.session_token
+
+    def commit_transaction(self, session_token: str) -> None:
+        """Run COMMIT in the transaction.
+
+        Not retried: a second COMMIT could not tell whether the first one landed.
+        When no response arrives, it has no status, or the status poll gives
+        up, the outcome is unknown. That is raised as OperationalError with SQLSTATE 08007
+        (transaction resolution unknown) so it can be told apart from a commit
+        the server refused.
+        """
+        try:
+            self._run_transaction_control("COMMIT", session_token=session_token)
+        except OperationalError as error:
+            if error.http_status is None:
+                raise OperationalError(
+                    "Commit outcome unknown: the commit's final status was not received", sqlstate="08007"
+                ) from error
+            raise
+
+    def rollback_transaction(self, session_token: str) -> None:
+        """Run ROLLBACK in the transaction."""
+        self._run_transaction_control("ROLLBACK", session_token=session_token)
+
+    def _run_transaction_control(
+        self, sql: str, *, session_token: Optional[str] = None, session_support: bool = False
+    ) -> QueryStatus:
+        """Run BEGIN/COMMIT/ROLLBACK and wait for it to complete, returning the final status.
+
+        Sent through /v3/query like any statement (the driver's own control SQL
+        bypasses the guard that rejects it from callers). Waiting for completion
+        means nothing else is sent on the transaction until the command is done.
+        """
+        response = self._execute_query(sql, None, None, session_token=session_token, session_support=session_support)
+        status = response.status
+        if not status.is_complete():
+            status = self.poll_until_complete(status.query_id)
+        return status
