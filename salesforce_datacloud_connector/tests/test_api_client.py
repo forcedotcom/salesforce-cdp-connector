@@ -69,7 +69,7 @@ def test_execute_query_sync_v3():
     assert len(response.data) == 2
     # execute_query returns the Arrow value as is; a scale-0 decimal column is a Decimal, not an int.
     # Compare the type too, since Decimal("30") == 30 would hide a change.
-    assert response.data[0] == ["Alice", Decimal("30")]
+    assert response.data[0] == ("Alice", Decimal("30"))
     assert isinstance(response.data[0][1], Decimal)
     assert response.returned_rows == 2
     assert response.status.query_id == "MTAuMjQuMTIzLjE5NDo3NDg0_cb6991ab"
@@ -507,7 +507,7 @@ def test_fetch_results_v3():
     response = client.fetch_results(query_id="query123", offset=0, row_limit=1000000, omit_schema=False)
 
     assert len(response.data) == 2
-    assert response.data[0] == [1, "first"]
+    assert response.data[0] == (1, "first")
     assert response.returned_rows == 2
     assert len(response.metadata) == 2
 
@@ -1033,7 +1033,7 @@ def test_execute_query_arrow_default_sends_arrow_accept_and_parses_body():
 
     response = client.execute_query("SELECT name, age FROM users")
 
-    assert response.data == [["Alice", Decimal("30")], ["Bob", Decimal("25")]]
+    assert response.data == [("Alice", Decimal("30")), ("Bob", Decimal("25"))]
     assert response.metadata[0].type == "varchar"
     assert response.metadata[1].type == "numeric"
     assert response.returned_rows == 2
@@ -1099,7 +1099,7 @@ def test_fetch_results_arrow_default_sends_arrow_accept_and_parses_body():
 
     response = client.fetch_results(query_id="query123")
 
-    assert response.data == [["first"], ["second"]]
+    assert response.data == [("first",), ("second",)]
     assert response.returned_rows == 2
 
 

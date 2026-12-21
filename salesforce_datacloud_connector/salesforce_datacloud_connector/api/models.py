@@ -6,7 +6,7 @@ These models represent the structure of API responses from the Query API endpoin
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import nanoarrow as na
 
@@ -214,21 +214,24 @@ def _decode_signed_decimal_column(column: "na.Array", scale: int, byte_width: in
     nanoarrow 0.9.0 decodes the little-endian two's-complement value of a
     decimal as an unsigned integer, so -123.45 comes back as a huge positive
     number. The bytes in the Arrow buffer are correct, so read them directly
-    as signed integers and let nanoarrow decide only which slots are NULL.
-    A result with several record batches is a chunked array, so each chunk
-    is decoded on its own.
+    as signed integers, and read NULL slots from the validity bitmap, so
+    nanoarrow never decodes the column itself. A result with several record
+    batches is a chunked array, so each chunk is decoded on its own.
     """
     values: List[Optional[Decimal]] = []
-    for chunk in column.iter_chunks():
-        data = bytes(chunk.buffer(1))
-        for i, decoded in enumerate(chunk.to_pylist()):
-            if decoded is None:
-                values.append(None)
-                continue
-            start = (chunk.offset + i) * byte_width
-            unscaled = int.from_bytes(data[start : start + byte_width], "little", signed=True)
-            # The string constructor is exact; scaleb() would round to the 28-digit decimal context.
-            values.append(Decimal(f"{unscaled}E{-scale}"))
+    exponent = -scale
+    for view in column.iter_chunk_views():
+        offset, length = view.offset, len(view)
+        data = bytes(view.buffer(1))
+        # The string constructor is exact; scaleb() would round to the 28-digit decimal context.
+        chunk: List[Optional[Decimal]] = [
+            Decimal(f"{int.from_bytes(data[start : start + byte_width], 'little', signed=True)}E{exponent}")
+            for start in range(offset * byte_width, (offset + length) * byte_width, byte_width)
+        ]
+        if view.null_count:
+            validity = view.buffer(0).elements(offset, length)
+            chunk = [value if valid else None for valid, value in zip(validity, chunk)]
+        values.extend(chunk)
     return values
 
 
@@ -278,16 +281,22 @@ class QueryResponse:
     Complete response from a query execution or result fetch.
 
     Attributes:
-        data: List of rows, where each row is a list of values
+        data: List of rows, where each row is a sequence of values (a tuple
+            when decoded from Arrow)
         metadata: List of column metadata
         returned_rows: Number of rows returned in this response
         status: Query status information (optional, not present in all responses)
+        needs_conversion: Whether the cursor must convert each value to its
+            Python type. from_arrow_bytes() sets False: Arrow decoding already
+            yields the final Python values, so converting them again only
+            costs time.
     """
 
-    data: List[List[Any]]
+    data: List[Sequence[Any]]
     metadata: List[ColumnMetadata]
     returned_rows: int
     status: Optional[QueryStatus] = None
+    needs_conversion: bool = True
 
     @classmethod
     def from_arrow_bytes(cls, raw: bytes, status: Optional[QueryStatus] = None) -> "QueryResponse":
@@ -313,21 +322,27 @@ class QueryResponse:
             array = stream.read_all()
 
         metadata = [ColumnMetadata.from_arrow_field(field) for field in schema.fields]
+        # Decode one column at a time and zip the columns into row tuples:
+        # far cheaper than building a Python tuple per row and then patching
+        # the decimal columns into it.
+        columns = []
         try:
-            rows = [list(row) for row in array.iter_tuples()]
+            for index, field in enumerate(schema.fields):
+                column = array.child(index)
+                if field.type in (na.Type.DECIMAL128, na.Type.DECIMAL256):
+                    byte_width = 16 if field.type == na.Type.DECIMAL128 else 32
+                    columns.append(_decode_signed_decimal_column(column, field.scale, byte_width))
+                else:
+                    columns.append(column.to_pylist())
         except (OverflowError, ValueError) as e:
             # e.g. a date or timestamp outside the range Python can represent
             raise DataError(f"Cannot decode a result value: {e}") from e
-        for index, field in enumerate(schema.fields):
-            if field.type in (na.Type.DECIMAL128, na.Type.DECIMAL256):
-                byte_width = 16 if field.type == na.Type.DECIMAL128 else 32
-                column = _decode_signed_decimal_column(array.child(index), field.scale, byte_width)
-                for row, value in zip(rows, column):
-                    row[index] = value
+        rows: List[Sequence[Any]] = list(zip(*columns)) if columns else [()] * len(array)
 
         return cls(
             data=rows,
             metadata=metadata,
             returned_rows=len(rows),
             status=status,
+            needs_conversion=False,
         )

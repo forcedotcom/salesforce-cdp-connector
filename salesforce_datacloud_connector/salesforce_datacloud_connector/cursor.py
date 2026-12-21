@@ -6,10 +6,10 @@ The Cursor class executes queries and manages result retrieval.
 
 import re
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .api.client import DataCloudQueryClient
-from .api.models import ColumnMetadata, QueryStatus
+from .api.models import ColumnMetadata, QueryResponse, QueryStatus
 from .exceptions import DataError, Error, InterfaceError, NotSupportedError, OperationalError, ProgrammingError
 from .types import build_description_tuple, convert_datacloud_value
 
@@ -38,8 +38,11 @@ class Cursor:
         self._client = client
         self._query_id: Optional[str] = None
         self._metadata: List[ColumnMetadata] = []
-        self._buffer: List[List[Any]] = []  # Current chunk buffer
+        self._buffer: List[Sequence[Any]] = []  # Current chunk buffer
         self._buffer_offset: int = 0  # Position in current buffer
+        # False when the buffer holds rows decoded from Arrow, which are
+        # already tuples of final Python values (see QueryResponse.needs_conversion).
+        self._buffer_needs_conversion: bool = True
         self._total_row_count: int = 0  # Total rows in result set
         self._fetched_rows: int = 0  # Total rows fetched from server
         self._description: Optional[List[Tuple]] = None
@@ -143,12 +146,42 @@ class Cursor:
             self._metadata = response.metadata
             self._build_description()
 
-        # Update buffer
-        self._buffer = response.data
-        self._buffer_offset = 0
+        self._load_buffer(response)
         self._fetched_rows += len(response.data)
 
-    def _convert_row(self, row: List[Any]) -> Tuple[Any, ...]:
+    def _load_buffer(self, response: QueryResponse):
+        """Make the response's rows the current buffer."""
+        self._buffer = response.data
+        self._buffer_offset = 0
+        self._buffer_needs_conversion = response.needs_conversion
+
+    def _take(self, size: Optional[int]) -> List[Tuple[Any, ...]]:
+        """
+        Return the next rows, at most size of them, or all remaining rows when
+        size is None. Fetches further chunks from the server as needed.
+        """
+        rows: List[Tuple[Any, ...]] = []
+        while size is None or len(rows) < size:
+            if self._buffer_offset >= len(self._buffer):
+                if self._fetched_rows >= self._total_row_count:
+                    break
+                self._fetch_next_chunk()
+                if not self._buffer:
+                    break
+            end = len(self._buffer) if size is None else min(len(self._buffer), self._buffer_offset + size - len(rows))
+            if self._buffer_needs_conversion:
+                # One row at a time, so a value that fails to convert leaves
+                # the cursor just past that row, as fetchone() always has.
+                while self._buffer_offset < end:
+                    row = self._buffer[self._buffer_offset]
+                    self._buffer_offset += 1
+                    rows.append(self._convert_row(row))
+            else:
+                rows.extend(self._buffer[self._buffer_offset : end])
+                self._buffer_offset = end
+        return rows
+
+    def _convert_row(self, row: Sequence[Any]) -> Tuple[Any, ...]:
         """
         Convert a row from API format to Python types.
 
@@ -260,8 +293,7 @@ class Cursor:
         # Handle sync vs async responses
         if response.status.is_complete():
             # Synchronous response - data is already available
-            self._buffer = response.data
-            self._buffer_offset = 0
+            self._load_buffer(response)
             self._fetched_rows = len(response.data)
         else:
             # Asynchronous response - need to poll until complete
@@ -346,25 +378,8 @@ class Cursor:
         self._check_closed()
         self._check_query_executed()
 
-        # Check if we need to fetch next chunk
-        if self._buffer_offset >= len(self._buffer):
-            # Current buffer exhausted, try to fetch next chunk
-            if self._fetched_rows < self._total_row_count:
-                self._fetch_next_chunk()
-            else:
-                # No more data
-                return None
-
-        # Check if buffer is empty (no more data)
-        if not self._buffer:
-            return None
-
-        # Get row from buffer
-        row = self._buffer[self._buffer_offset]
-        self._buffer_offset += 1
-
-        # Convert and return
-        return self._convert_row(row)
+        rows = self._take(1)
+        return rows[0] if rows else None
 
     def fetchmany(self, size: Optional[int] = None) -> List[Tuple[Any, ...]]:
         """
@@ -385,14 +400,7 @@ class Cursor:
         if size is None:
             size = self.arraysize
 
-        rows = []
-        for _ in range(size):
-            row = self.fetchone()
-            if row is None:
-                break
-            rows.append(row)
-
-        return rows
+        return self._take(size)
 
     def fetchall(self) -> List[Tuple[Any, ...]]:
         """
@@ -409,14 +417,7 @@ class Cursor:
         self._check_closed()
         self._check_query_executed()
 
-        rows = []
-        while True:
-            row = self.fetchone()
-            if row is None:
-                break
-            rows.append(row)
-
-        return rows
+        return self._take(None)
 
     def close(self):
         """
@@ -539,6 +540,13 @@ class Cursor:
         Raises:
             StopIteration: When no more rows
         """
+        # Fast path for rows decoded from Arrow: hand out the buffered tuple
+        # directly. close() and a new execute() empty the buffer, so a closed
+        # or reset cursor still goes through fetchone() and its checks.
+        if not self._buffer_needs_conversion and self._buffer_offset < len(self._buffer):
+            row = self._buffer[self._buffer_offset]
+            self._buffer_offset += 1
+            return row
         row = self.fetchone()
         if row is None:
             raise StopIteration

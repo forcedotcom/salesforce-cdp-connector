@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import threading
 
+import pyarrow as pa
 import pytest
 
 from salesforce_datacloud_connector.api.client import DataCloudQueryClient
@@ -20,6 +21,8 @@ from salesforce_datacloud_connector.exceptions import (
     OperationalError,
     ProgrammingError,
 )
+
+from ._arrow_fixtures import build_arrow_ipc_bytes
 
 
 def create_mock_client():
@@ -685,6 +688,169 @@ def test_cursor_iteration():
     assert len(rows) == 2
     assert rows[0] == ("Alice",)
     assert rows[1] == ("Bob",)
+
+
+ARROW_PAGES = [
+    [(1, "a"), (2, "b"), (3, "c")],
+    [(4, "d"), (5, None)],
+    [(6, "f")],
+]
+ARROW_ROWS = [row for page in ARROW_PAGES for row in page]
+
+
+def _cursor_over_arrow_pages(pages=ARROW_PAGES):
+    """A cursor whose query returns the given pages decoded from Arrow, as the
+    client does: the first page from execute(), the rest from fetch_results()."""
+    fields = [pa.field("n", pa.int64()), pa.field("s", pa.string())]
+    total = sum(len(page) for page in pages)
+    status = QueryStatus(
+        query_id="q1", completion_status="ResultsProduced", progress=1.0, row_count=total, chunk_count=len(pages)
+    )
+    responses, offset = {}, 0
+    for page in pages:
+        responses[offset] = QueryResponse.from_arrow_bytes(
+            build_arrow_ipc_bytes(fields, page), status=status if offset == 0 else None
+        )
+        offset += len(page)
+
+    client = create_mock_client()
+    client.execute_query.return_value = responses[0]
+    client.fetch_results.side_effect = lambda query_id, offset, **kwargs: responses[offset]
+    cursor = Cursor(client)
+    cursor.execute("SELECT n, s FROM t")
+    return cursor
+
+
+def _drain_with_fetchmany(cursor, size):
+    rows = []
+    while True:
+        batch = cursor.fetchmany(size)
+        if not batch:
+            return rows
+        assert len(batch) <= size
+        rows.extend(batch)
+
+
+def _drain_with_fetchone(cursor):
+    rows = []
+    while True:
+        row = cursor.fetchone()
+        if row is None:
+            return rows
+        rows.append(row)
+
+
+@pytest.mark.parametrize(
+    "drain",
+    [
+        lambda cursor: cursor.fetchall(),
+        lambda cursor: list(cursor),
+        _drain_with_fetchone,
+        lambda cursor: _drain_with_fetchmany(cursor, 1),
+        lambda cursor: _drain_with_fetchmany(cursor, 2),
+        lambda cursor: _drain_with_fetchmany(cursor, 4),
+        lambda cursor: _drain_with_fetchmany(cursor, 100),
+        lambda cursor: [cursor.fetchone(), *cursor.fetchmany(3), next(cursor), *cursor],
+    ],
+    ids=["fetchall", "iter", "fetchone", "fetchmany1", "fetchmany2", "fetchmany4", "fetchmany100", "mixed"],
+)
+def test_arrow_rows_are_the_same_through_every_fetch_method(drain):
+    """Every fetch method returns the same tuples, across page boundaries."""
+    cursor = _cursor_over_arrow_pages()
+
+    rows = drain(cursor)
+
+    assert rows == ARROW_ROWS
+    assert all(type(row) is tuple for row in rows)
+    assert cursor.fetchone() is None
+    assert cursor.fetchmany(5) == []
+    assert cursor.fetchall() == []
+
+
+def test_arrow_rows_skip_per_value_conversion(monkeypatch):
+    """Rows decoded from Arrow are returned as they are, without converting each value again."""
+
+    def fail(*args, **kwargs):
+        raise AssertionError("Arrow values must not be converted again")
+
+    monkeypatch.setattr("salesforce_datacloud_connector.cursor.convert_datacloud_value", fail)
+    cursor = _cursor_over_arrow_pages()
+
+    assert cursor.fetchone() == (1, "a")
+    assert cursor.fetchmany(3) == [(2, "b"), (3, "c"), (4, "d")]
+    assert next(cursor) == (5, None)
+    assert cursor.fetchall() == [(6, "f")]
+
+
+def test_iterating_a_closed_cursor_raises():
+    """The fast iteration path still refuses a closed cursor."""
+    cursor = _cursor_over_arrow_pages()
+    assert next(cursor) == (1, "a")
+
+    cursor.close()
+
+    with pytest.raises(InterfaceError):
+        next(cursor)
+
+
+def test_iteration_after_reexecute_returns_only_the_new_result():
+    """Rows left over from the previous result are not handed out after execute()."""
+    cursor = _cursor_over_arrow_pages()
+    assert next(cursor) == (1, "a")
+
+    cursor._client.execute_query.return_value = QueryResponse.from_arrow_bytes(
+        build_arrow_ipc_bytes([pa.field("n", pa.int64())], [(10,), (11,)]),
+        status=QueryStatus(
+            query_id="q2", completion_status="ResultsProduced", progress=1.0, row_count=2, chunk_count=1
+        ),
+    )
+    cursor.execute("SELECT n FROM u")
+
+    assert list(cursor) == [(10,), (11,)]
+
+
+def _cursor_over_string_pages(pages, column_type):
+    """A cursor over hand-built rows that still need converting to column_type."""
+    total = sum(len(page) for page in pages)
+    metadata = [ColumnMetadata(name="c", type=column_type)]
+    responses, offset = {}, 0
+    for page in pages:
+        responses[offset] = QueryResponse(data=page, metadata=metadata, returned_rows=len(page))
+        offset += len(page)
+    responses[0].status = QueryStatus(
+        query_id="q1", completion_status="ResultsProduced", progress=1.0, row_count=total, chunk_count=len(pages)
+    )
+
+    client = create_mock_client()
+    client.execute_query.return_value = responses[0]
+    client.fetch_results.side_effect = lambda query_id, offset, **kwargs: responses[offset]
+    cursor = Cursor(client)
+    cursor.execute("SELECT c FROM t")
+    return cursor
+
+
+def test_rows_that_need_conversion_are_converted_across_pages():
+    cursor = _cursor_over_string_pages([[["1"], ["2"], ["3"]], [["4"], ["5"]]], "integer")
+
+    assert cursor.fetchmany(2) == [(1,), (2,)]
+    assert cursor.fetchmany(2) == [(3,), (4,)]
+    assert list(cursor) == [(5,)]
+
+
+@pytest.mark.parametrize(
+    "fetch",
+    [lambda cursor: cursor.fetchone(), lambda cursor: cursor.fetchmany(5), lambda cursor: cursor.fetchall()],
+    ids=["fetchone", "fetchmany", "fetchall"],
+)
+def test_conversion_error_leaves_the_cursor_after_the_bad_row(fetch):
+    """A value that fails to convert raises DataError; the next fetch continues after that row."""
+    cursor = _cursor_over_string_pages([[["1"], ["x"], ["3"]], [["4"]]], "integer")
+    assert cursor.fetchone() == (1,)
+
+    with pytest.raises(DataError):
+        fetch(cursor)
+
+    assert cursor.fetchall() == [(3,), (4,)]
 
 
 def test_callproc_raises_not_supported():
