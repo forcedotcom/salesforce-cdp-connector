@@ -7,6 +7,8 @@ This module implements the v3 REST transport layer for the Query API:
 - fetch_results: GET /api/v3/query/{id}/rows
 - cancel_query: DELETE /api/v3/query/{id}
 - poll_until_complete: blocking poll until a query completes
+- begin_transaction / commit_transaction / rollback_transaction: BEGIN, COMMIT
+  and ROLLBACK through POST /api/v3/query, for Connection's transactions
 
 Output format: execute_query and fetch_results request the Arrow IPC stream
 via the Accept header. get_query_status has no Arrow variant per the v3 spec
@@ -28,6 +30,10 @@ from .sql_params import pick_name, rewrite_named_parameters
 
 _JSON_MEDIA_TYPE = "application/json"
 _ARROW_MEDIA_TYPE = "application/vnd.apache.arrow.stream"
+# Transactions: the query setting that opts a request in, and the header that
+# routes a request to the node holding its transaction.
+SESSION_SUPPORT_SETTING = "v3_session_support"
+SESSION_ROUTING_HEADER = "x-hyperdb-query-id"
 
 
 # SQLSTATE for failures the server did not describe (the JDBC driver uses the same code).
@@ -90,6 +96,21 @@ class DataCloudQueryClient:
     Includes automatic retry logic for transient failures of idempotent calls.
     The query-creating POST is never retried: each attempt would start a new
     query on the server.
+
+    Transactions follow the server's session-token contract, all over
+    ``POST /api/v3/query``:
+
+    * every request in a transaction sets the query setting ``v3_session_support=true``;
+    * ``BEGIN`` opens a transaction, and its final status carries ``sessionToken``;
+    * later statements send that token as ``sessionToken`` in the body and as the
+      ``x-hyperdb-query-id`` routing header of that request only;
+    * each successful final status carries the token for the next statement, and none
+      once the block has ended (``COMMIT`` or ``ROLLBACK``).
+
+    The HTTP field name and the routing header value are assumed until the HTTP
+    API documents them, and the server needs its transaction support enabled.
+    Connection drives this through begin_transaction(), execute_query(...,
+    session_token=...), commit_transaction() and rollback_transaction().
     """
 
     # Retry configuration
@@ -177,6 +198,7 @@ class DataCloudQueryClient:
         retry_count: int = 0,
         accept: Optional[str] = None,
         auth_refreshed: bool = False,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> requests.Response:
         """
         Make an HTTP request with retry logic.
@@ -196,6 +218,8 @@ class DataCloudQueryClient:
             accept: Accept header value. Defaults to JSON when omitted; pass
                 the client's Arrow media type explicitly for the data-bearing
                 endpoints (execute_query, fetch_results).
+            extra_headers: Headers for this request only, applied over the
+                client's headers (e.g. the transaction routing header).
 
         Returns:
             Response object
@@ -204,10 +228,13 @@ class DataCloudQueryClient:
             Exception: If request fails after all retries
         """
         try:
+            headers = self._get_headers(accept=accept or _JSON_MEDIA_TYPE)
+            if extra_headers:
+                headers.update(extra_headers)
             response = self._http.session.request(
                 method=method,
                 url=url,
-                headers=self._get_headers(accept=accept or _JSON_MEDIA_TYPE),
+                headers=headers,
                 params=params,
                 json=json_data,
                 timeout=self._http.timeout,
@@ -226,6 +253,7 @@ class DataCloudQueryClient:
                         retry_count,
                         accept,
                         auth_refreshed=True,
+                        extra_headers=extra_headers,
                     )
 
                 # Don't retry client errors (4xx except 429)
@@ -244,6 +272,7 @@ class DataCloudQueryClient:
                         retry_count + 1,
                         accept,
                         auth_refreshed,
+                        extra_headers,
                     )
 
                 # All retries exhausted
@@ -263,6 +292,7 @@ class DataCloudQueryClient:
                     retry_count + 1,
                     accept,
                     auth_refreshed,
+                    extra_headers,
                 )
             raise OperationalError(f"Request failed: {e}") from e
 
@@ -487,6 +517,8 @@ class DataCloudQueryClient:
         sql: str,
         parameters: Optional[Dict[str, Any]] = None,
         settings: Optional[Dict[str, str]] = None,
+        *,
+        session_token: Optional[str] = None,
     ) -> QueryResponse:
         """
         Execute a SQL query via POST /api/v3/query.
@@ -497,6 +529,9 @@ class DataCloudQueryClient:
             settings: Per-call query settings (e.g. {"time_zone": "UTC"}), merged
                 over the connection-level defaults; per-call wins on collision.
                 A value of None drops that setting for this call.
+            session_token: Run the statement in the transaction this token
+                identifies (see the class docstring). The final status carries
+                the token to use next, or none once the block ended.
 
         Returns:
             QueryResponse with initial results and status
@@ -505,11 +540,25 @@ class DataCloudQueryClient:
             ProgrammingError: For SQL syntax errors (400) or an invalid setting
             OperationalError: For auth/network failures (401, 403, 500+)
         """
+        return self._execute_query(sql, parameters, settings, session_token=session_token)
+
+    def _execute_query(
+        self,
+        sql: str,
+        parameters: Optional[Dict[str, Any]],
+        settings: Optional[Dict[str, str]],
+        *,
+        session_token: Optional[str] = None,
+        session_support: bool = False,
+    ) -> QueryResponse:
         # v3 accepts only positional (qmark) parameters; rewrite any :name
         # placeholders and build the positional array in SQL order.
         sql, sql_params = self._bind_parameters(sql, parameters)
 
         merged_settings = self._merge_settings(settings)
+        if session_support or session_token is not None:
+            # Opts the request in to transactions; implied by a session token.
+            merged_settings[SESSION_SUPPORT_SETTING] = "true"
 
         request_body = {
             "sql": sql,
@@ -522,7 +571,16 @@ class DataCloudQueryClient:
         if merged_settings:
             request_body["settings"] = merged_settings
 
-        response = self._make_request("POST", self._base_url, json_data=request_body, accept=_ARROW_MEDIA_TYPE)
+        extra_headers = None
+        if session_token is not None:
+            # Only this request carries the token; polling, fetch and cancel use
+            # the query id.
+            request_body["sessionToken"] = session_token
+            extra_headers = {SESSION_ROUTING_HEADER: session_token}
+
+        response = self._make_request(
+            "POST", self._base_url, json_data=request_body, accept=_ARROW_MEDIA_TYPE, extra_headers=extra_headers
+        )
 
         # Parse status from x-hyperdb-status header (v3) first. The header carries
         # the queryId/rowCount/completionStatus the cursor relies on, and must be
@@ -680,3 +738,55 @@ class DataCloudQueryClient:
 
             # Long-polling with waitTimeMs means we don't need additional sleep
             # The server will wait up to waitTimeMs before responding
+
+    def begin_transaction(self) -> str:
+        """Run BEGIN with session support on and return the session token it opens.
+
+        Raises:
+            OperationalError: If the final status has no session token, e.g.
+                because the server does not have transaction support enabled
+        """
+        status = self._run_transaction_control("BEGIN", session_support=True)
+        if status.session_token is None:
+            raise OperationalError(
+                "BEGIN returned no session token; the server may not have transaction support enabled"
+            )
+        return status.session_token
+
+    def commit_transaction(self, session_token: str) -> None:
+        """Run COMMIT in the transaction.
+
+        Not retried: a second COMMIT could not tell whether the first one landed.
+        When no response arrives, it has no status, or the status poll gives
+        up, the outcome is unknown. That is raised as OperationalError with
+        SQLSTATE 08007 (transaction resolution unknown) so it can be told apart
+        from a commit the server refused.
+        """
+        try:
+            self._run_transaction_control("COMMIT", session_token=session_token)
+        except OperationalError as error:
+            if error.http_status is None:
+                raise OperationalError(
+                    "Commit outcome unknown: the commit's final status was not received", sqlstate="08007"
+                ) from error
+            raise
+
+    def rollback_transaction(self, session_token: str) -> None:
+        """Run ROLLBACK in the transaction."""
+        self._run_transaction_control("ROLLBACK", session_token=session_token)
+
+    def _run_transaction_control(
+        self, sql: str, *, session_token: Optional[str] = None, session_support: bool = False
+    ) -> QueryStatus:
+        """Run BEGIN/COMMIT/ROLLBACK and wait for it to complete, returning the final status.
+
+        Sent through POST /api/v3/query like any statement (the driver's own
+        control SQL bypasses the cursor guard that rejects it from callers).
+        Waiting for completion means nothing else is sent on the transaction
+        until the command is done.
+        """
+        response = self._execute_query(sql, None, None, session_token=session_token, session_support=session_support)
+        status = response.status
+        if not status.is_complete():
+            status = self.poll_until_complete(status.query_id)
+        return status

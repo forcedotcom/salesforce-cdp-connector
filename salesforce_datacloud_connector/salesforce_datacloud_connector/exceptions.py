@@ -161,6 +161,8 @@ _SQLSTATE_CLASS_TO_EXCEPTION = {
     "3D": ProgrammingError,
     "3F": ProgrammingError,
     "21": ProgrammingError,
+    # Invalid transaction state (e.g. 25P02 statement in a failed transaction)
+    "25": InternalError,
     # Connection, resources, operator intervention (incl. 57014 query canceled), system errors
     "08": OperationalError,
     "53": OperationalError,

@@ -25,6 +25,9 @@ class QueryStatus:
         row_count: Total number of rows in the result set
         chunk_count: Number of chunks the results are divided into
         expiration_time: When the query results expire (if applicable)
+        session_token: Transaction session token, sent when the request opted in
+            with v3_session_support. Present while the statement's transaction
+            block is open, absent once it has ended.
     """
 
     query_id: str
@@ -33,6 +36,7 @@ class QueryStatus:
     row_count: int
     chunk_count: int
     expiration_time: Optional[str] = None
+    session_token: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "QueryStatus":
@@ -51,6 +55,12 @@ class QueryStatus:
         if completion_status.upper() == "RUNNING_OR_UNSPECIFIED":
             completion_status = "RUNNING"
 
+        # A malformed token is an error, not "no token": treating it as absent would
+        # end the transaction on the client and silently start a new one.
+        session_token = data.get("sessionToken")
+        if session_token is not None and not isinstance(session_token, str):
+            raise TypeError("sessionToken must be a string")
+
         return cls(
             query_id=data.get("queryId", ""),
             completion_status=completion_status,
@@ -58,6 +68,7 @@ class QueryStatus:
             row_count=data.get("rowCount", 0),
             chunk_count=data.get("chunkCount", 0),
             expiration_time=data.get("expirationTime"),
+            session_token=session_token or None,
         )
 
     def is_complete(self) -> bool:

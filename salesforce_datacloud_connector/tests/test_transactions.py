@@ -1,0 +1,706 @@
+"""Tests for transactions (autocommit off) over the Data Cloud client's session tokens.
+
+BEGIN/COMMIT/ROLLBACK run as statements on POST /api/v3/query with the query
+setting v3_session_support=true. Each final status carries the session token
+for the next statement. The HTTP spelling is assumed until the HTTP API
+documents it: "sessionToken" in the status and the request body, plus the token
+as the x-hyperdb-query-id routing header of transactional requests.
+"""
+
+import base64
+import inspect
+import json
+import threading
+import time
+from unittest.mock import Mock
+
+import pyarrow as pa
+import pytest
+import requests
+import responses
+
+import salesforce_datacloud_connector as sfdc
+from salesforce_datacloud_connector import connection as connection_module
+from salesforce_datacloud_connector.api.client import DataCloudQueryClient
+from salesforce_datacloud_connector.api.models import QueryStatus
+from salesforce_datacloud_connector.connection import Connection
+from salesforce_datacloud_connector.exceptions import (
+    DatabaseError,
+    DataError,
+    InterfaceError,
+    InternalError,
+    NotSupportedError,
+    OperationalError,
+    ProgrammingError,
+    map_http_error_to_exception,
+)
+from tests._arrow_fixtures import build_arrow_ipc_bytes
+
+ENDPOINT = "https://tenant.c360a.salesforce.com"
+QUERY_URL = f"{ENDPOINT}/api/v3/query"
+ROUTING_HEADER = "x-hyperdb-query-id"
+
+
+def _cdp_token():
+    def b64(data):
+        return base64.urlsafe_b64encode(json.dumps(data).encode()).rstrip(b"=").decode()
+
+    return f"{b64({'alg': 'none'})}.{b64({'exp': time.time() + 3600})}.sig"
+
+
+def _connect(**kwargs):
+    return sfdc.connect(auth_type="cdp_token", cdp_token=_cdp_token(), tenant_endpoint=ENDPOINT, **kwargs)
+
+
+def _status(token=None, **fields):
+    status = {"queryId": "q1", "completionStatus": "FINISHED", "progress": 1.0, "rowCount": 0, "chunkCount": 0}
+    if token is not None:
+        status["sessionToken"] = token
+    status.update(fields)
+    return status
+
+
+def _add_ok(token=None, *, rows=False, **fields):
+    """Queue a successful, complete response to the next POST /api/v3/query."""
+    body = b""
+    if rows:
+        body = build_arrow_ipc_bytes([pa.field("n", pa.int32(), nullable=False)], [(1,)])
+        fields = {"completionStatus": "RESULTS_PRODUCED", "rowCount": 1, "chunkCount": 1, **fields}
+    headers = {"x-hyperdb-status": json.dumps(_status(token, **fields))}
+    responses.add(responses.POST, QUERY_URL, body=body, headers=headers, status=200)
+
+
+def _add_failure(sqlstate, message="failed", http_status=400):
+    """Queue a failed response to the next POST /api/v3/query."""
+    status = {"queryId": None, "completionStatus": "ERROR", "chunkCount": 0, "rowCount": 0}
+    status["error"] = {"error": sqlstate, "message": message}
+    headers = {"x-hyperdb-status": json.dumps(status)}
+    responses.add(responses.POST, QUERY_URL, body="", headers=headers, status=http_status)
+
+
+def _sent():
+    """(sql, body sessionToken, routing header, v3_session_support) for each POST /api/v3/query."""
+    sent = []
+    for call in responses.calls:
+        if call.request.method != "POST":
+            continue
+        body = json.loads(call.request.body)
+        sent.append(
+            (
+                body["sql"],
+                body.get("sessionToken"),
+                call.request.headers.get(ROUTING_HEADER),
+                body.get("settings", {}).get("v3_session_support"),
+            )
+        )
+    return sent
+
+
+def _sql_sent():
+    return [sql for sql, _, _, _ in _sent()]
+
+
+# --- autocommit on (default) ------------------------------------------------
+
+
+@responses.activate
+def test_default_autocommit_sends_no_session_setting_token_or_header():
+    _add_ok()
+    _add_ok(rows=True)
+    conn = _connect()
+    assert conn.autocommit is True
+
+    cur = conn.cursor()
+    cur.execute("SELECT 1")
+    cur.execute("SELECT n FROM t")
+    conn.commit()
+    conn.rollback()
+    conn.close()
+
+    assert _sent() == [("SELECT 1", None, None, None), ("SELECT n FROM t", None, None, None)]
+
+
+def test_autocommit_is_keyword_only():
+    assert inspect.signature(sfdc.connect).parameters["autocommit"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert inspect.signature(Connection).parameters["autocommit"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_cursor_knows_its_connection():
+    conn = _connect()
+    assert conn.cursor().connection is conn
+
+
+# --- begin / statements / commit --------------------------------------------
+
+
+@responses.activate
+def test_statements_run_in_one_transaction_with_the_token_and_commit():
+    _add_ok("s1")  # BEGIN
+    _add_ok("s1")  # SELECT 1
+    _add_ok("s1", rows=True)  # SELECT n
+    _add_ok()  # COMMIT ends the block
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    cur.execute("SELECT 1")
+    cur.execute("SELECT n FROM t")
+    assert cur.fetchall() == [(1,)]
+    conn.commit()
+
+    assert _sent() == [
+        ("BEGIN", None, None, "true"),
+        ("SELECT 1", "s1", "s1", "true"),
+        ("SELECT n FROM t", "s1", "s1", "true"),
+        ("COMMIT", "s1", "s1", "true"),
+    ]
+
+
+@responses.activate
+def test_after_commit_the_next_statement_begins_a_new_transaction():
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_ok()
+    _add_ok("s2")
+    _add_ok("s2")
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    cur.execute("SELECT 1")
+    conn.commit()
+    cur.execute("SELECT 2")
+
+    assert _sql_sent() == ["BEGIN", "SELECT 1", "COMMIT", "BEGIN", "SELECT 2"]
+    assert _sent()[-1][1:3] == ("s2", "s2")
+
+
+@responses.activate
+def test_each_final_status_replaces_the_token():
+    _add_ok("s1")
+    _add_ok("s2")
+    _add_ok("s3")
+    _add_ok()
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    cur.execute("SELECT 1")
+    cur.execute("SELECT 2")
+    conn.commit()
+
+    assert [token for _, token, _, _ in _sent()] == [None, "s1", "s2", "s3"]
+
+
+@responses.activate
+def test_a_final_status_without_a_token_ends_the_transaction():
+    _add_ok("s1")  # BEGIN
+    _add_ok()  # the statement's status has no token: the server ended the block
+    _add_ok("s2")  # BEGIN again
+    _add_ok("s2")
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    cur.execute("SELECT 1")
+    conn.commit()  # nothing open: nothing is sent
+    cur.execute("SELECT 2")
+
+    assert _sql_sent() == ["BEGIN", "SELECT 1", "BEGIN", "SELECT 2"]
+    assert conn.autocommit is False
+
+
+@responses.activate
+def test_commit_and_rollback_without_a_statement_send_nothing():
+    conn = _connect(autocommit=False)
+    conn.commit()
+    conn.rollback()
+    assert len(responses.calls) == 0
+
+
+@responses.activate
+def test_begin_sends_the_connection_headers_and_settings():
+    _add_ok("s1")
+    _add_ok("s1")
+    conn = _connect(dataspace="sales", workload="nightly", query_settings={"time_zone": "UTC"}, autocommit=False)
+
+    conn.cursor().execute("SELECT 1")
+
+    begin, statement = (call.request for call in responses.calls)
+    assert json.loads(begin.body)["settings"] == {"time_zone": "UTC", "v3_session_support": "true"}
+    assert json.loads(statement.body)["settings"] == {"time_zone": "UTC", "v3_session_support": "true"}
+    for request in (begin, statement):
+        assert request.headers["ctx-dataspace-ds_name"] == "sales"
+        assert request.headers["x-hyperdb-workload"] == "python-connector-v2_nightly"
+        assert request.headers["Authorization"].startswith("Bearer ")
+    assert ROUTING_HEADER not in begin.headers
+    assert statement.headers[ROUTING_HEADER] == "s1"
+
+
+@responses.activate
+def test_statement_settings_are_merged_with_the_session_setting():
+    _add_ok("s1")
+    _add_ok("s1")
+    conn = _connect(autocommit=False)
+
+    conn.cursor().execute("SELECT 1", settings={"time_zone": "UTC"})
+
+    assert json.loads(responses.calls[1].request.body)["settings"] == {
+        "time_zone": "UTC",
+        "v3_session_support": "true",
+    }
+
+
+@responses.activate
+def test_an_asynchronous_begin_is_polled_before_the_first_statement():
+    _add_ok(queryId="qb", completionStatus="RUNNING", progress=0.0)
+    responses.add(responses.GET, f"{QUERY_URL}/qb", json=_status("s1", queryId="qb"), status=200)
+    _add_ok("s1")
+    conn = _connect(autocommit=False)
+
+    conn.cursor().execute("SELECT 1")
+
+    assert [c.request.method for c in responses.calls] == ["POST", "GET", "POST"]
+    assert _sent()[-1][1:3] == ("s1", "s1")
+
+
+@responses.activate
+def test_the_token_comes_from_the_polled_final_status_and_polls_carry_no_token():
+    _add_ok("s1")  # BEGIN
+    _add_ok("s1", queryId="q2", completionStatus="RUNNING", progress=0.0)
+    responses.add(responses.GET, f"{QUERY_URL}/q2", json=_status("s2", queryId="q2"), status=200)
+    _add_ok("s2")
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    cur.execute("SELECT 1")
+    cur.execute("SELECT 2")
+
+    poll = next(c.request for c in responses.calls if c.request.method == "GET")
+    assert ROUTING_HEADER not in poll.headers
+    assert "sessionToken" not in poll.url
+    assert _sent()[-1][1:3] == ("s2", "s2")
+
+
+@responses.activate
+def test_an_auth_retry_keeps_the_session_token_and_routing_header():
+    _add_ok("s1")
+    _add_failure("28000", "expired token", http_status=401)
+    _add_ok("s1")
+    conn = _connect(autocommit=False)
+
+    conn.cursor().execute("SELECT 1")
+
+    assert _sent()[1:] == [("SELECT 1", "s1", "s1", "true"), ("SELECT 1", "s1", "s1", "true")]
+
+
+@pytest.mark.parametrize("token_field", [{}, {"sessionToken": ""}])
+@responses.activate
+def test_begin_without_a_token_fails_and_no_transaction_is_kept(token_field):
+    _add_ok(**token_field)
+    _add_ok("s1")
+    _add_ok("s1")
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    with pytest.raises(OperationalError, match="no session token"):
+        cur.execute("SELECT 1")
+    cur.execute("SELECT 1")  # begins again
+
+    assert _sql_sent() == ["BEGIN", "BEGIN", "SELECT 1"]
+
+
+@responses.activate
+def test_a_malformed_token_is_an_error_and_keeps_the_previous_token():
+    _add_ok("s1")
+    _add_ok(sessionToken=42)
+    _add_ok()  # ROLLBACK
+    conn = _connect(autocommit=False)
+
+    with pytest.raises(OperationalError, match="unexpected field types"):
+        conn.cursor().execute("SELECT 1")
+    conn.rollback()
+
+    assert _sent()[-1] == ("ROLLBACK", "s1", "s1", "true")
+
+
+def test_status_session_token_parsing():
+    assert QueryStatus.from_dict(_status("s1")).session_token == "s1"
+    assert QueryStatus.from_dict(_status()).session_token is None
+    assert QueryStatus.from_dict(_status(sessionToken="")).session_token is None
+    with pytest.raises(TypeError):
+        QueryStatus.from_dict(_status(sessionToken=["s1"]))
+
+
+# --- failures ---------------------------------------------------------------
+
+
+@responses.activate
+def test_failed_statement_keeps_the_token_and_blocks_further_statements_until_rollback():
+    _add_ok("s1")
+    _add_failure("22012", "division by zero")
+    _add_ok()  # ROLLBACK
+    _add_ok("s2")
+    _add_ok("s2", rows=True)
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    with pytest.raises(DataError):
+        cur.execute("SELECT 1/0")
+    with pytest.raises(InternalError) as err:
+        conn.cursor().execute("SELECT 1")
+    assert err.value.sqlstate == "25P02"
+    assert _sql_sent() == ["BEGIN", "SELECT 1/0"]  # the blocked statement was not sent
+
+    conn.rollback()
+    cur.execute("SELECT 1")
+
+    assert _sent()[2] == ("ROLLBACK", "s1", "s1", "true")
+    assert _sql_sent()[3:] == ["BEGIN", "SELECT 1"]
+
+
+@responses.activate
+def test_commit_after_a_failed_statement_rolls_back_and_raises():
+    _add_ok("s1")
+    _add_failure("42P01", "no such table")
+    _add_ok()  # ROLLBACK
+    conn = _connect(autocommit=False)
+
+    with pytest.raises(ProgrammingError):
+        conn.cursor().execute("SELECT * FROM missing")
+    with pytest.raises(OperationalError) as err:
+        conn.commit()
+
+    assert err.value.sqlstate == "40000"
+    assert _sent()[-1] == ("ROLLBACK", "s1", "s1", "true")
+    assert "COMMIT" not in _sql_sent()
+
+
+@responses.activate
+def test_sql_rejected_by_the_client_guard_does_not_fail_the_transaction():
+    _add_ok("s1")
+    _add_ok("s1", rows=True)
+    _add_ok("s1", rows=True)
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+    cur.execute("SELECT 1")
+
+    with pytest.raises(ProgrammingError):
+        cur.execute(42)
+    with pytest.raises(ProgrammingError):
+        cur.execute("COMMIT")
+    with pytest.raises(NotSupportedError):
+        cur.execute("INSERT INTO t VALUES (1)")
+    cur.execute("SELECT 2")  # still usable: none of those requests was sent
+
+    assert _sql_sent() == ["BEGIN", "SELECT 1", "SELECT 2"]
+
+
+@responses.activate
+def test_writes_are_still_rejected_before_a_transaction_begins():
+    conn = _connect(autocommit=False)
+
+    with pytest.raises(NotSupportedError, match="read-only"):
+        conn.cursor().execute("INSERT INTO t VALUES (1)")
+    assert len(responses.calls) == 0
+    conn.commit()  # nothing was opened
+    assert len(responses.calls) == 0
+
+
+def test_sqlstate_class_25_is_an_internal_error():
+    error = map_http_error_to_exception(400, "in failed transaction", sqlstate="25P02")
+    assert isinstance(error, InternalError)
+    assert error.sqlstate == "25P02"
+
+
+# --- commit outcomes --------------------------------------------------------
+
+
+@responses.activate
+def test_commit_conflict_raises_rolls_back_and_releases_the_transaction():
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_failure("40001", "could not serialize access", http_status=409)
+    _add_ok()  # ROLLBACK
+    conn = _connect(autocommit=False)
+    conn.cursor().execute("SELECT 1")
+
+    with pytest.raises(OperationalError) as err:
+        conn.commit()
+
+    assert err.value.sqlstate == "40001"
+    assert _sent()[-2:] == [("COMMIT", "s1", "s1", "true"), ("ROLLBACK", "s1", "s1", "true")]
+    conn.rollback()  # the transaction is over: nothing more is sent
+    assert len(responses.calls) == 4
+
+
+@responses.activate
+def test_commit_without_a_response_is_unknown_and_not_retried_or_rolled_back():
+    _add_ok("s1")
+    _add_ok("s1")
+    responses.add(responses.POST, QUERY_URL, body=requests.ConnectionError("connection reset"))
+    conn = _connect(autocommit=False)
+    conn.cursor().execute("SELECT 1")
+
+    with pytest.raises(OperationalError) as err:
+        conn.commit()
+
+    assert err.value.sqlstate == "08007"
+    assert "outcome unknown" in str(err.value)
+    assert _sql_sent() == ["BEGIN", "SELECT 1", "COMMIT"]
+
+
+@responses.activate
+def test_commit_whose_poll_gives_up_is_unknown(monkeypatch):
+    def give_up(self, query_id, *args, **kwargs):
+        raise OperationalError("Query timed out after 300 seconds")
+
+    monkeypatch.setattr(DataCloudQueryClient, "poll_until_complete", give_up)
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_ok("s1", queryId="qc", completionStatus="RUNNING", progress=0.0)
+    conn = _connect(autocommit=False)
+    conn.cursor().execute("SELECT 1")
+
+    with pytest.raises(OperationalError) as err:
+        conn.commit()
+
+    assert err.value.sqlstate == "08007"
+    assert "ROLLBACK" not in _sql_sent()
+
+
+# --- rollback / close -------------------------------------------------------
+
+
+@responses.activate
+def test_rollback_server_error_raises_but_ends_the_transaction():
+    _add_ok("s1")
+    _add_ok("s1", rows=True)
+    _add_failure("XX000", "internal error", http_status=500)
+    conn = _connect(autocommit=False)
+    conn.cursor().execute("SELECT 1")
+
+    with pytest.raises(DatabaseError):
+        conn.rollback()
+    sent = len(responses.calls)
+    conn.rollback()
+    assert len(responses.calls) == sent
+
+
+@responses.activate
+def test_close_rolls_back_an_open_transaction():
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_ok()
+    conn = _connect(autocommit=False)
+    conn.cursor().execute("SELECT 1")
+
+    conn.close()
+
+    assert _sent()[-1] == ("ROLLBACK", "s1", "s1", "true")
+    assert conn.closed
+
+
+@responses.activate
+def test_close_ignores_rollback_errors_and_still_closes():
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_failure("XX000", "internal error", http_status=500)
+    conn = _connect(autocommit=False)
+    conn.cursor().execute("SELECT 1")
+
+    with conn:
+        pass  # __exit__ closes
+
+    assert conn.closed
+    with pytest.raises(InterfaceError):
+        conn.commit()
+
+
+@responses.activate
+def test_close_does_not_wait_forever_for_a_running_statement(monkeypatch):
+    monkeypatch.setattr(connection_module, "_CLOSE_WAIT_SECONDS", 0.05)
+    _add_ok("s1")
+    _add_ok("s1")
+    conn = _connect(autocommit=False)
+    conn.cursor().execute("SELECT 1")
+
+    with conn._statement_lock:  # stands in for a statement running on another thread
+        conn.close()
+
+    assert conn.closed
+    assert "ROLLBACK" not in _sql_sent()  # left to the server's transaction expiry
+
+
+# --- concurrency ------------------------------------------------------------
+
+
+@responses.activate
+def test_statements_from_several_threads_never_overlap_in_a_transaction():
+    active, peak = [0], [0]
+    lock = threading.Lock()
+
+    def respond(request):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        with lock:
+            active[0] -= 1
+        return 200, {"x-hyperdb-status": json.dumps(_status("s1"))}, b""
+
+    responses.add_callback(responses.POST, QUERY_URL, callback=respond)
+    conn = _connect(autocommit=False)
+    errors = []
+
+    def run(n):
+        try:
+            conn.cursor().execute(f"SELECT {n}")
+        except Exception as error:  # surfaced below
+            errors.append(error)
+
+    threads = [threading.Thread(target=run, args=(n,)) for n in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    conn.commit()
+
+    assert errors == []
+    assert peak[0] == 1
+    assert _sql_sent().count("BEGIN") == 1
+    assert _sql_sent()[-1] == "COMMIT"
+
+
+# --- autocommit attribute ---------------------------------------------------
+
+
+@responses.activate
+def test_autocommit_cannot_change_while_a_transaction_is_open():
+    _add_ok("s1")
+    _add_ok("s1", rows=True)
+    _add_ok()
+    conn = _connect(autocommit=False)
+    conn.cursor().execute("SELECT 1")
+
+    with pytest.raises(ProgrammingError, match="transaction is open"):
+        conn.autocommit = True
+    conn.autocommit = False  # unchanged value is fine
+    conn.commit()
+    conn.autocommit = True
+    assert conn.autocommit is True
+
+
+@responses.activate
+def test_autocommit_can_be_turned_off_after_connecting():
+    _add_ok("s1")
+    _add_ok("s1")
+    conn = _connect()
+
+    conn.autocommit = False
+    conn.cursor().execute("SELECT 1")
+
+    assert _sql_sent() == ["BEGIN", "SELECT 1"]
+
+
+@responses.activate
+def test_autocommit_must_be_a_bool():
+    conn = _connect()
+    with pytest.raises(ProgrammingError, match="bool"):
+        conn.autocommit = 0
+    with pytest.raises(ProgrammingError, match="bool"):
+        _connect(autocommit="no")
+    with pytest.raises(ProgrammingError, match="bool"):
+        sfdc.connect(auth_type="username_password", username="u", password="p", client_id="c", autocommit=None)
+    assert len(responses.calls) == 0
+
+
+def test_connection_checks_autocommit_before_asking_for_the_tenant_endpoint():
+    provider = Mock()
+    with pytest.raises(ProgrammingError, match="bool"):
+        Connection(provider, autocommit=1)
+    provider.get_tenant_endpoint.assert_not_called()
+
+
+def test_autocommit_on_a_closed_connection_raises():
+    conn = _connect()
+    conn.close()
+    with pytest.raises(InterfaceError):
+        conn.autocommit = False
+
+
+# --- transaction() context manager ------------------------------------------
+
+
+@responses.activate
+def test_transaction_block_commits_and_restores_autocommit():
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_ok()
+    conn = _connect()
+
+    with conn.transaction() as same:
+        assert same is conn and conn.autocommit is False
+        conn.cursor().execute("SELECT 1")
+
+    assert conn.autocommit is True
+    assert _sent()[-1] == ("COMMIT", "s1", "s1", "true")
+
+
+@responses.activate
+def test_transaction_block_rolls_back_on_error_and_keeps_the_error():
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_failure("XX000", "internal error", http_status=500)  # must not replace the caller's error
+    conn = _connect()
+
+    with pytest.raises(KeyError):
+        with conn.transaction():
+            conn.cursor().execute("SELECT 1")
+            raise KeyError("app failure")
+
+    assert conn.autocommit is True
+    assert _sent()[-1] == ("ROLLBACK", "s1", "s1", "true")
+
+
+@responses.activate
+def test_transaction_block_refuses_to_nest_in_an_open_transaction():
+    _add_ok("s1")
+    _add_ok("s1", rows=True)
+    conn = _connect(autocommit=False)
+    conn.cursor().execute("SELECT 1")
+
+    with pytest.raises(ProgrammingError, match="already open"):
+        with conn.transaction():
+            pass
+    assert conn.autocommit is False
+
+
+# --- SQL guard --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("autocommit", [True, False])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "BEGIN",
+        "start transaction",
+        "COMMIT",
+        "end",
+        "ROLLBACK",
+        "abort",
+        "SAVEPOINT s1",
+        "RELEASE SAVEPOINT s1",
+        "/* c */ -- x\n  commit;",
+    ],
+)
+@responses.activate
+def test_transaction_control_sql_is_rejected_without_a_request(sql, autocommit):
+    conn = _connect(autocommit=autocommit)
+    with pytest.raises(ProgrammingError, match="commit\\(\\) and rollback\\(\\)"):
+        conn.cursor().execute(sql)
+    assert len(responses.calls) == 0
+
+
+@pytest.mark.parametrize("sql", ["SELECT 1", "WITH x AS (SELECT 1) SELECT * FROM x", "(SELECT 1)", "BEGINNING"])
+@responses.activate
+def test_guard_matches_whole_first_words(sql):
+    _add_ok()
+    _connect().cursor().execute(sql)
+    assert _sql_sent() == [sql]

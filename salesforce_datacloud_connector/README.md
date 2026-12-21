@@ -370,6 +370,46 @@ A timeout raises `OperationalError`. The query submission is never retried
 automatically, because each attempt would start another query on the server;
 idempotent calls (token requests, status polls, row fetches) are retried.
 
+### Transactions
+
+By default each statement commits on its own (`autocommit=True`). Turn
+autocommit off to run several statements in one server-side transaction, ended
+by `commit()` or `rollback()`:
+
+```python
+conn = sfdc.connect(..., autocommit=False)
+cur = conn.cursor()
+cur.execute("SELECT count(*) FROM orders")
+cur.execute("SELECT sum(total) FROM orders")
+conn.commit()
+```
+
+Or for one block, which commits when it ends and rolls back if it raises:
+
+```python
+with conn.transaction():
+    cur.execute("SELECT count(*) FROM orders")
+    cur.execute("SELECT sum(total) FROM orders")
+```
+
+- `autocommit` is keyword-only in `connect()` and can also be set on the
+  connection (`conn.autocommit = False`), but not while a transaction is open.
+- The first statement after autocommit is turned off, or after `commit()` /
+  `rollback()`, opens the transaction. Every cursor of the connection runs in
+  it, one statement at a time, even across threads.
+- The connection stays read-only: DML/DDL is still rejected. Transaction
+  control SQL (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, ...) is rejected with
+  `ProgrammingError`; use the connection's methods instead.
+- After a statement fails, further statements raise `InternalError`
+  (SQLSTATE `25P02`) until `rollback()`, and `commit()` rolls back and raises
+  `OperationalError` (SQLSTATE `40000`).
+- A commit the server rejects raises `OperationalError`, for example SQLSTATE
+  `40001` for a conflict; rerun the whole transaction. A commit whose answer
+  never arrived raises SQLSTATE `08007` (outcome unknown) and is not retried.
+- `close()` rolls back an open transaction.
+- The server needs its transaction support enabled. Without it, the first
+  statement fails with `OperationalError` ("BEGIN returned no session token").
+
 ### Cursor array size
 
 ```python
@@ -404,8 +444,12 @@ This connector follows
 
 - `cursor()` — create a new cursor.
 - `close()` — close the connection.
-- `commit()` — no-op (read-only driver).
-- `rollback()` — no-op (read-only driver).
+- `commit()` — commit the open transaction; a no-op with autocommit on.
+- `rollback()` — roll back the open transaction; a no-op with autocommit on.
+- `autocommit` — whether each statement commits on its own (default `True`).
+  See [Transactions](#transactions).
+- `transaction()` — context manager that runs a block in one transaction
+  (extension).
 
 #### Cursor
 
@@ -434,6 +478,7 @@ This connector follows
 - `rowcount` — total rows in the result set, reported by the server after
   `execute()` (`-1` before any query is executed).
 - `arraysize` — default fetch size for `fetchmany()`.
+- `connection` — the connection that created the cursor (extension).
 
 ### Exception hierarchy
 

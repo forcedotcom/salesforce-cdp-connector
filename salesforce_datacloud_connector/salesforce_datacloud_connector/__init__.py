@@ -60,7 +60,7 @@ from .api.models import QueryStatus
 
 # Import connection
 from .api.client import build_user_agent
-from .connection import Connection
+from .connection import Connection, _check_autocommit
 
 # Import authenticators
 from .auth.oauth import (
@@ -104,6 +104,8 @@ def connect(
     cdp_token: Optional[str] = None,
     tenant_endpoint: Optional[str] = None,
     timeout: float = HttpOptions.DEFAULT_TIMEOUT_SECONDS,
+    *,
+    autocommit: bool = True,
 ) -> Connection:
     """
     Create a connection to Salesforce Data Cloud.
@@ -147,6 +149,10 @@ def connect(
             this well above that; raise it for slow networks or very large
             results. A timeout is raised as OperationalError; the query is not
             resubmitted.
+        autocommit: Keyword-only. True (default) commits each statement on its
+            own. False groups the connection's statements into one transaction,
+            ended by commit() or rollback(); see Connection.autocommit. The
+            server needs its transaction support enabled.
 
 
     Returns:
@@ -156,6 +162,7 @@ def connect(
         ValueError: If required parameters are missing for the selected auth type,
             if timeout is not positive, or if user_agent or workload is not a
             printable ASCII string
+        ProgrammingError: If autocommit is not a bool
         OperationalError: If authentication fails
 
     Examples:
@@ -189,6 +196,7 @@ def connect(
     """
     _check_header_option("user_agent", user_agent)
     _check_header_option("workload", workload)
+    _check_autocommit(autocommit)
 
     # One Session (and one timeout) shared by the OAuth, token-exchange and query calls.
     http = HttpOptions(timeout=timeout)
@@ -206,6 +214,7 @@ def connect(
             user_agent=user_agent,
             query_settings=query_settings,
             http=http,
+            autocommit=autocommit,
         )
 
     # Validate and create authenticator based on auth_type
@@ -281,6 +290,7 @@ def connect(
         user_agent=user_agent,
         query_settings=query_settings,
         http=http,
+        autocommit=autocommit,
     )
 
 

@@ -6,15 +6,22 @@ The Cursor class executes queries and manages result retrieval.
 
 import re
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from .api.client import DataCloudQueryClient
 from .api.models import ColumnMetadata, QueryStatus
 from .exceptions import DataError, Error, InterfaceError, NotSupportedError, OperationalError, ProgrammingError
 from .types import build_description_tuple, convert_datacloud_value
 
+if TYPE_CHECKING:
+    from .connection import Connection
+
 # Leading whitespace and SQL comments, which the server ignores before the first keyword.
 _LEADING_NOISE = re.compile(r"(?:\s+|/\*.*?\*/|--[^\n]*)*", re.DOTALL)
+_FIRST_WORD = re.compile(r"[A-Za-z]+")
+# Connection owns transactions (autocommit, commit(), rollback()); SQL that opened or
+# ended one behind its back would leave the driver and the server out of step.
+_TRANSACTION_CONTROL = frozenset({"BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE"})
 
 
 class Cursor:
@@ -28,14 +35,17 @@ class Cursor:
     # Cursor attributes per DB-API 2.0
     arraysize = 1  # Default number of rows to fetch with fetchmany()
 
-    def __init__(self, client: DataCloudQueryClient):
+    def __init__(self, client: DataCloudQueryClient, connection: Optional["Connection"] = None):
         """
         Initialize cursor.
 
         Args:
             client: API client for executing queries
+            connection: The Connection that created the cursor (DB-API's optional
+                ``cursor.connection``). Statements run in its open transaction.
         """
         self._client = client
+        self.connection = connection
         self._query_id: Optional[str] = None
         self._metadata: List[ColumnMetadata] = []
         self._buffer: List[List[Any]] = []  # Current chunk buffer
@@ -193,9 +203,13 @@ class Cursor:
             Self (allows chaining)
 
         Raises:
-            ProgrammingError: For SQL syntax errors, or if operation is not a string
+            ProgrammingError: For SQL syntax errors, if operation is not a string,
+                or for transaction-control SQL (BEGIN, COMMIT, ROLLBACK, ...);
+                use Connection.autocommit, commit() and rollback() instead
             NotSupportedError: For unsupported operations (DML/DDL in V1)
             InterfaceError: If cursor is closed
+            InternalError: If the connection's transaction already failed
+                (SQLSTATE 25P02); call Connection.rollback()
         """
         self._check_closed()
 
@@ -215,6 +229,11 @@ class Cursor:
             for cmd in ("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE")
         ):
             raise NotSupportedError("V1 driver is read-only. DML/DDL operations are not supported.")
+        first_word = _FIRST_WORD.match(operation_upper)
+        if first_word and first_word.group(0) in _TRANSACTION_CONTROL:
+            raise ProgrammingError(
+                f"{first_word.group(0)} is not allowed in SQL; use Connection.autocommit, commit() and rollback() instead"
+            )
 
         with self._cancel_lock:
             self._executing = True
@@ -229,7 +248,23 @@ class Cursor:
     def _run_query(
         self, operation: str, parameters: Optional[Dict[str, Any]], settings: Optional[Dict[str, Any]]
     ) -> "Cursor":
-        response = self._client.execute_query(operation, parameters, settings=settings)
+        if self.connection is None:
+            return self._run_statement(operation, parameters, settings, {})[0]
+        return self.connection._run_in_transaction(
+            lambda extra: self._run_statement(operation, parameters, settings, extra)
+        )
+
+    def _run_statement(
+        self,
+        operation: str,
+        parameters: Optional[Dict[str, Any]],
+        settings: Optional[Dict[str, Any]],
+        extra: Dict[str, str],
+    ) -> Tuple["Cursor", QueryStatus]:
+        # extra is {"session_token": ...} inside a transaction and {} otherwise, so
+        # outside a transaction the client is called exactly as before. The final
+        # status is returned for the connection to take the next token from.
+        response = self._client.execute_query(operation, parameters, settings=settings, **extra)
         if response.status is None:
             raise OperationalError("Query response did not include a query status")
 
@@ -274,7 +309,7 @@ class Cursor:
 
         self._rowcount = self._total_row_count
 
-        return self
+        return self, self._query_status
 
     def executemany(self, operation: str, seq_of_parameters: List[Dict[str, Any]]):
         """

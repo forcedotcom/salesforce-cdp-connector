@@ -4,14 +4,41 @@ DB-API 2.0 Connection implementation for Salesforce Data Cloud.
 The Connection class manages the database connection and creates cursors.
 """
 
+import contextlib
+import threading
 import weakref
-from typing import Dict, List, Optional
+from dataclasses import dataclass
+from typing import Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 
 from .api.client import DataCloudQueryClient
+from .api.models import QueryStatus
 from .cursor import Cursor
-from .exceptions import InterfaceError, ProgrammingError
+from .exceptions import Error, InterfaceError, InternalError, OperationalError, ProgrammingError
 from .http_options import HttpOptions
 from .metadata import DataCloudTable
+
+_T = TypeVar("_T")
+
+# How long close() waits for a statement running on another thread before it gives
+# up on rolling back (the server's transaction expiry then cleans up).
+_CLOSE_WAIT_SECONDS = 5.0
+
+
+@dataclass
+class _Transaction:
+    """A server-side transaction this connection has open."""
+
+    # The latest session token the server returned for it.
+    token: str
+    # Set when a statement in the transaction raised. The token is kept, since
+    # the failed block still needs a ROLLBACK. Like PostgreSQL, the driver
+    # refuses further statements and turns commit() into a rollback.
+    failed: bool = False
+
+
+def _check_autocommit(value) -> None:
+    if not isinstance(value, bool):
+        raise ProgrammingError(f"autocommit must be a bool, got {type(value).__name__}")
 
 
 class Connection:
@@ -30,6 +57,8 @@ class Connection:
         user_agent: Optional[str] = None,
         query_settings: Optional[Dict[str, str]] = None,
         http: Optional[HttpOptions] = None,
+        *,
+        autocommit: bool = True,
     ):
         """
         Initialize connection.
@@ -45,9 +74,17 @@ class Connection:
                 https://tableau.github.io/hyper-db/docs/hyper-api/connection#connection-settings
             http: Transport options (session, timeout, TLS verification, proxies)
                 for query requests
+            autocommit: When True (the default) every statement commits on its
+                own. False groups statements into a transaction; see the
+                autocommit property.
+
+        Raises:
+            ProgrammingError: If autocommit is not a bool (checked before the
+                token provider is asked for the tenant endpoint)
 
         Note: Use the connect() factory function instead of instantiating directly.
         """
+        _check_autocommit(autocommit)
         self._token_provider = token_provider
         self._dataspace = dataspace
         self._workload = workload
@@ -68,6 +105,15 @@ class Connection:
             query_settings=query_settings,
         )
 
+        # With autocommit off, one statement at a time: each completes before the
+        # next is sent on the transaction, and commit()/rollback() wait for it.
+        # Taken before _txn_lock, never after.
+        self._statement_lock = threading.Lock()
+        # Guards _txn and _autocommit; held across begin_transaction().
+        self._txn_lock = threading.Lock()
+        self._txn: Optional[_Transaction] = None
+        self._autocommit = autocommit
+
     def _check_closed(self):
         """Raise InterfaceError if connection is closed."""
         if self._closed:
@@ -84,16 +130,104 @@ class Connection:
             InterfaceError: If connection is closed
         """
         self._check_closed()
-        cursor = Cursor(self._client)
+        cursor = Cursor(self._client, connection=self)
         self._cursors.add(cursor)
         return cursor
+
+    @property
+    def autocommit(self) -> bool:
+        """Whether each statement commits on its own (default True).
+
+        Set it to False to group statements: the first statement after that, or
+        after commit()/rollback(), opens a transaction on the server. Every
+        cursor of this connection then runs in it until commit() or rollback().
+        close() rolls it back.
+
+        Statements in a transaction run one at a time, even across threads.
+        Data Cloud connections stay read-only, so a transaction groups reads
+        (for example, several queries that see the same snapshot).
+
+        Raises (on assignment):
+            ProgrammingError: Changing the value while a transaction is open,
+                or assigning a non-bool
+            InterfaceError: If connection is closed
+        """
+        return self._autocommit
+
+    @autocommit.setter
+    def autocommit(self, value: bool) -> None:
+        self._check_closed()
+        _check_autocommit(value)
+        with self._txn_lock:
+            if value != self._autocommit and self._txn is not None:
+                raise ProgrammingError(
+                    "Cannot change autocommit while a transaction is open; call commit() or rollback() first"
+                )
+            self._autocommit = value
+
+    def _run_in_transaction(self, statement: Callable[[Dict[str, str]], Tuple[_T, QueryStatus]]) -> _T:
+        """Run one statement, in the open transaction when autocommit is off.
+
+        statement gets the keyword arguments to pass to the client's execute
+        call and returns (result, final status) once the statement completed.
+        With autocommit on it gets {}, so the client is called exactly as
+        before. With it off, statements run one at a time with
+        {"session_token": ...}: the first opens the transaction, and the token
+        is replaced from each successful final status. Any exception marks the
+        transaction failed but keeps its token, because the driver cannot tell
+        whether the server aborted the block, and ROLLBACK still needs it.
+        """
+        if self._autocommit:
+            return statement({})[0]
+        with self._statement_lock:
+            txn = self._open_transaction()
+            try:
+                result, status = statement({"session_token": txn.token})
+            except BaseException:
+                txn.failed = True
+                raise
+            with self._txn_lock:
+                if status.session_token is not None:
+                    txn.token = status.session_token
+                elif self._txn is txn:
+                    # A successful status without a token: the server ended the block.
+                    self._txn = None
+            return result
+
+    def _open_transaction(self) -> _Transaction:
+        """Return the open transaction, beginning one if needed. Called under _statement_lock."""
+        with self._txn_lock:
+            self._check_closed()
+            if self._txn is None:
+                self._txn = _Transaction(self._client.begin_transaction())
+            elif self._txn.failed:
+                raise InternalError(
+                    "Current transaction is aborted; call rollback() before running more statements",
+                    sqlstate="25P02",
+                )
+            return self._txn
+
+    def _take_transaction(self) -> Optional[_Transaction]:
+        """Detach the open transaction, so the next statement starts a new one."""
+        with self._txn_lock:
+            txn, self._txn = self._txn, None
+        return txn
+
+    def _rollback_quietly(self, session_token: str) -> None:
+        """Best-effort rollback for cleanup paths that already have an outcome to report."""
+        try:
+            self._client.rollback_transaction(session_token)
+        except Error:
+            pass
 
     def close(self):
         """
         Close the connection.
 
-        The connection is unusable after this call. All cursors created from it
-        are closed too (using them raises InterfaceError), and the HTTP session
+        The connection is unusable after this call. An open transaction is
+        rolled back (best effort: if a statement is still running on another
+        thread after a short wait, the server's transaction expiry cleans up
+        instead). All cursors created from it are closed too (using them raises InterfaceError), and the HTTP session
         the driver created for this connection is closed so its sockets are
         released. A session supplied by the caller through HttpOptions is left
         open because the caller owns it.
@@ -104,35 +238,106 @@ class Connection:
         for cursor in list(self._cursors):
             cursor.close()
         self._cursors.clear()
+        # PEP 249: closing without commit() rolls back. Errors are ignored so the
+        # session below is still released.
+        if self._statement_lock.acquire(timeout=_CLOSE_WAIT_SECONDS):
+            try:
+                txn = self._take_transaction()
+                if txn is not None:
+                    self._rollback_quietly(txn.token)
+            finally:
+                self._statement_lock.release()
         http = self._client._http
         if http.owns_session:
             http.session.close()
 
     def commit(self):
         """
-        Commit any pending transaction.
+        Commit the open transaction, if any.
 
-        Note: V1 driver is read-only, so this is a no-op.
-        Provided for DB-API 2.0 compliance.
+        With autocommit on (the default) each statement has already committed,
+        so there is nothing to do. Whatever the outcome, the transaction is over
+        afterwards and the next statement starts a new one.
 
         Raises:
             InterfaceError: If connection is closed
+            OperationalError: If a statement in the transaction failed, so it
+                was rolled back instead (SQLSTATE 40000); if the server rejected
+                the commit, e.g. a conflict (SQLSTATE 40001: rerun the whole
+                transaction); or if no response arrived, so the outcome is
+                unknown (SQLSTATE 08007)
+            DatabaseError: Any other error the server returns for the commit
         """
         self._check_closed()
-        # No-op for read-only driver
+        with self._statement_lock:  # wait for a statement still running on another thread
+            txn = self._take_transaction()
+            if txn is None:
+                return
+            if txn.failed:
+                self._rollback_quietly(txn.token)
+                raise OperationalError("Transaction was rolled back because a statement in it failed", sqlstate="40000")
+            try:
+                self._client.commit_transaction(txn.token)
+            except Error as error:
+                if error.sqlstate != "08007":
+                    # The commit was refused, which can leave a failed block that
+                    # still needs ROLLBACK. Not after 08007: the outcome is unknown,
+                    # and a rollback must not be mistaken for the answer.
+                    self._rollback_quietly(txn.token)
+                raise
 
     def rollback(self):
         """
-        Rollback any pending transaction.
+        Roll back the open transaction, if any.
 
-        Note: V1 driver is read-only, so this is a no-op.
-        Provided for DB-API 2.0 compliance.
+        With autocommit on (the default) there is never an open transaction, so
+        there is nothing to do. The transaction is over afterwards even if this
+        raises, and the next statement starts a new one.
 
         Raises:
             InterfaceError: If connection is closed
+            DatabaseError: If the server fails the rollback, e.g. because the
+                transaction already expired
         """
         self._check_closed()
-        # No-op for read-only driver
+        with self._statement_lock:  # wait for a statement still running on another thread
+            txn = self._take_transaction()
+            if txn is not None:
+                self._client.rollback_transaction(txn.token)
+
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator["Connection"]:
+        """Run a block in one transaction: commit when it ends, roll back if it raises.
+
+        Turns autocommit off for the block and restores it afterwards. An error
+        from the rollback is dropped so the block's own exception propagates.
+
+        Example:
+            with conn.transaction():
+                cur.execute("SELECT count(*) FROM orders")
+                cur.execute("SELECT sum(total) FROM orders")
+
+        Raises:
+            ProgrammingError: If a transaction is already open
+        """
+        self._check_closed()
+        if self._txn is not None:
+            raise ProgrammingError("A transaction is already open; call commit() or rollback() first")
+        previous = self._autocommit
+        self.autocommit = False
+        try:
+            yield self
+        except BaseException:
+            try:
+                self.rollback()
+            except Error:
+                pass
+            raise
+        else:
+            self.commit()
+        finally:
+            if not self._closed and self._txn is None:
+                self.autocommit = previous
 
     def list_tables(
         self,
