@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import requests
 
+from .._arrow import ArrowQueryResponse
 from ..exceptions import Error, OperationalError, ProgrammingError, map_http_error_to_exception
 from ..http_options import HttpOptions
 from .models import QueryResponse, QueryStatus
@@ -28,6 +29,10 @@ from .sql_params import pick_name, rewrite_named_parameters
 
 _JSON_MEDIA_TYPE = "application/json"
 _ARROW_MEDIA_TYPE = "application/vnd.apache.arrow.stream"
+# Hyper transactions: the query setting that opts a request in, and the header that
+# routes a request to the node holding its transaction.
+SESSION_SUPPORT_SETTING = "v3_session_support"
+SESSION_ROUTING_HEADER = "x-hyperdb-query-id"
 
 
 # SQLSTATE for failures the server did not describe (the JDBC driver uses the same code).
@@ -181,6 +186,7 @@ class DataCloudQueryClient:
         retry_count: int = 0,
         accept: Optional[str] = None,
         auth_refreshed: bool = False,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> requests.Response:
         """
         Make an HTTP request with retry logic.
@@ -200,6 +206,8 @@ class DataCloudQueryClient:
             accept: Accept header value. Defaults to JSON when omitted; pass
                 the client's Arrow media type explicitly for the data-bearing
                 endpoints (execute_query, fetch_results).
+            extra_headers: Headers for this request only, applied over the
+                client's headers (e.g. the transaction routing header).
 
         Returns:
             Response object
@@ -208,10 +216,13 @@ class DataCloudQueryClient:
             Exception: If request fails after all retries
         """
         try:
+            headers = self._get_headers(accept=accept or _JSON_MEDIA_TYPE)
+            if extra_headers:
+                headers.update(extra_headers)
             response = self._http.session.request(
                 method=method,
                 url=url,
-                headers=self._get_headers(accept=accept or _JSON_MEDIA_TYPE),
+                headers=headers,
                 params=params,
                 json=json_data,
                 timeout=self._http.timeout,
@@ -230,6 +241,7 @@ class DataCloudQueryClient:
                         retry_count,
                         accept,
                         auth_refreshed=True,
+                        extra_headers=extra_headers,
                     )
 
                 # Don't retry client errors (4xx except 429)
@@ -248,6 +260,7 @@ class DataCloudQueryClient:
                         retry_count + 1,
                         accept,
                         auth_refreshed,
+                        extra_headers,
                     )
 
                 # All retries exhausted
@@ -267,6 +280,7 @@ class DataCloudQueryClient:
                     retry_count + 1,
                     accept,
                     auth_refreshed,
+                    extra_headers,
                 )
             raise OperationalError(f"Request failed: {e}") from e
 
@@ -380,6 +394,16 @@ class DataCloudQueryClient:
             raise _malformed_response(response, "Query response is not a valid Arrow stream") from e
 
     @staticmethod
+    def _arrow_batches_from_response(response: requests.Response) -> ArrowQueryResponse:
+        """Parse Arrow buffers using the same malformed-response contract as row retrieval."""
+        try:
+            return ArrowQueryResponse.from_arrow_bytes(response.content)
+        except Error:
+            raise
+        except Exception as error:
+            raise _malformed_response(response, "Query response is not a valid Arrow stream") from error
+
+    @staticmethod
     def _status_from_dict(data: Any, response: requests.Response) -> QueryStatus:
         """Build a QueryStatus from decoded JSON, raising OperationalError if it is not a usable status object."""
         if not isinstance(data, dict):
@@ -491,6 +515,8 @@ class DataCloudQueryClient:
         sql: str,
         parameters: Optional[Dict[str, Any]] = None,
         settings: Optional[Dict[str, str]] = None,
+        *,
+        session_token: Optional[str] = None,
     ) -> QueryResponse:
         """
         Execute a SQL query via POST /api/v3/query.
@@ -501,6 +527,9 @@ class DataCloudQueryClient:
             settings: Per-call query settings (e.g. {"time_zone": "UTC"}), merged
                 over the connection-level defaults; per-call wins on collision.
                 A value of None drops that setting for this call.
+            session_token: Run the statement in the transaction this token
+                identifies (see TransactionalQueryClient). The final status
+                carries the token to use next, or none once the block ended.
 
         Returns:
             QueryResponse with initial results and status
@@ -509,11 +538,25 @@ class DataCloudQueryClient:
             ProgrammingError: For SQL syntax errors (400) or an invalid setting
             OperationalError: For auth/network failures (401, 403, 500+)
         """
+        return self._execute_query(sql, parameters, settings, session_token=session_token)
+
+    def execute_arrow_query(
+        self, sql, parameters=None, settings=None, *, session_token: Optional[str] = None
+    ) -> ArrowQueryResponse:
+        """Execute a query while retaining Arrow buffers instead of Python rows."""
+        return self._execute_query(sql, parameters, settings, arrow_batches=True, session_token=session_token)
+
+    def _execute_query(
+        self, sql, parameters, settings, *, arrow_batches=False, session_token=None, session_support=False
+    ):
         # v3 accepts only positional (qmark) parameters; rewrite any :name
         # placeholders and build the positional array in SQL order.
         sql, sql_params = self._bind_parameters(sql, parameters)
 
         merged_settings = self._merge_settings(settings)
+        if session_support or session_token is not None:
+            # Opts the request in to transactions; implied by a session token.
+            merged_settings[SESSION_SUPPORT_SETTING] = "true"
 
         request_body = {
             "sql": sql,
@@ -528,7 +571,18 @@ class DataCloudQueryClient:
 
         request_body.update(self._extra_body())
 
-        response = self._make_request("POST", self._base_url, json_data=request_body, accept=_ARROW_MEDIA_TYPE)
+        extra_headers = None
+        if session_token is not None:
+            # Only this request carries the token; polling, fetch and cancel use
+            # the query id. Assumed until Hyper's HTTP API defines them:
+            # "sessionToken" is the JSON name of QueryParam.session_token, and
+            # the routing header carries the token itself.
+            request_body["sessionToken"] = session_token
+            extra_headers = {SESSION_ROUTING_HEADER: session_token}
+
+        response = self._make_request(
+            "POST", self._base_url, json_data=request_body, accept=_ARROW_MEDIA_TYPE, extra_headers=extra_headers
+        )
 
         # Parse status from x-hyperdb-status header (v3) first. The header carries
         # the queryId/rowCount/completionStatus the cursor relies on, and must be
@@ -549,12 +603,15 @@ class DataCloudQueryClient:
         # any rows yet (still running) rather than a malformed response -- unlike an
         # empty-but-valid IPC stream (schema message present, zero rows), which
         # from_arrow_bytes handles on its own.
-        if not response.content:
+        status = self._status_from_dict(status_data, response)
+        if arrow_batches:
+            query_response = self._arrow_batches_from_response(response) if response.content else ArrowQueryResponse()
+        elif not response.content:
             query_response = QueryResponse(data=[], metadata=[], returned_rows=0)
         else:
             query_response = self._arrow_from_response(response)
 
-        query_response.status = self._status_from_dict(status_data, response)
+        query_response.status = status
 
         return query_response
 
@@ -613,6 +670,13 @@ class DataCloudQueryClient:
             ProgrammingError: If offset is out of range (400)
             OperationalError: For network failures
         """
+        return self._fetch_results(query_id, offset, row_limit)
+
+    def fetch_arrow_results(self, query_id: str, offset: int = 0, row_limit: int = 1000000) -> ArrowQueryResponse:
+        """Fetch a result page without materializing Python rows."""
+        return self._fetch_results(query_id, offset, row_limit, arrow_batches=True)
+
+    def _fetch_results(self, query_id, offset, row_limit, *, arrow_batches=False):
         url = f"{self._base_url}/{query_id}/rows"
         params = {
             "offset": offset,
@@ -627,15 +691,15 @@ class DataCloudQueryClient:
             # part yet still comes back 200 with an empty body rather than
             # a parseable (even if empty) IPC stream.
             if not response.content:
-                return QueryResponse(data=[], metadata=[], returned_rows=0)
-            return self._arrow_from_response(response)
+                return ArrowQueryResponse() if arrow_batches else QueryResponse(data=[], metadata=[], returned_rows=0)
+            return self._arrow_batches_from_response(response) if arrow_batches else self._arrow_from_response(response)
         except OperationalError:
             raise
         except Exception as e:
             # Handle "Request out of range" gracefully (400 error)
             if "out of range" in str(e).lower():
                 # Return empty response
-                return QueryResponse(data=[], metadata=[], returned_rows=0)
+                return ArrowQueryResponse() if arrow_batches else QueryResponse(data=[], metadata=[], returned_rows=0)
             raise
 
     def cancel_query(self, query_id: str):

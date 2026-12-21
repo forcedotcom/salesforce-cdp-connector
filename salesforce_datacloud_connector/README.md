@@ -119,6 +119,35 @@ with sfdc.connect(...) as conn:
         print(f"Total accounts: {count}")
 ```
 
+## Arrow batch queries
+
+For columnar consumers, `Connection.execute_arrow_query()` returns an
+`ArrowBatchReader` instead of materializing Python rows:
+
+```python
+with conn.execute_arrow_query("SELECT :value AS value", {"value": 7}) as results:
+    for batch in results:
+        # A nanoarrow struct Array: one record batch, with Arrow types intact.
+        consume_arrow_batch(batch)
+```
+
+The batches implement the Arrow C Data interface. For example, optional
+PyArrow consumers can import a batch with `pyarrow.array(batch)` without
+converting its values to Python objects. Retained batches remain valid after
+the reader or connection closes. Use the reader's context manager when
+stopping early to release unread buffers.
+
+The call waits for query completion; iteration fetches all remaining pages.
+Each HTTP response is buffered and decoded as Arrow IPC before its batches
+are yielded. This API does not incrementally stream a response from the
+network. `Cursor.fetchall()` continues to return Python tuples for DB-API
+callers. Named parameters and query settings work with both APIs.
+
+Call `results.cancel()` (for example from a timeout thread) to stop the query on the
+server and close the reader. A `__next__` call in progress on another thread then raises
+`OperationalError`. The cancel request uses the `contextvars` context captured when the
+reader was created.
+
 ## Local endpoints
 
 `connect(auth_type="none", ...)` talks to a `/v3/query` endpoint you run yourself (for example a local
@@ -137,9 +166,58 @@ conn = sfdc.connect(
   is invoked for every request. Use the callable for values that change per query, backed
   by a `contextvars.ContextVar` that your request middleware sets, to propagate the acting
   user or trace ids. Errors raised by the callable surface as `InterfaceError`.
-- They override the connector's defaults. `Accept` and `Content-Type` cannot be overridden.
+- They override the connector's defaults. `Accept`, `Content-Type` and `x-hyperdb-query-id`
+  (which routes transactional requests) cannot be overridden.
 - These headers assert identity, so only point the client at an endpoint you control.
   A warning is issued for a non-loopback `http://` URL.
+
+### Writes and transactions
+
+A local endpoint accepts DML/DDL. With the default `autocommit=True`, each statement commits
+on its own and nothing changes on the wire. Turn autocommit off to group statements into one
+server-side transaction:
+
+```python
+conn = sfdc.connect(auth_type="none", tenant_endpoint="http://localhost:8080", autocommit=False)
+cur = conn.cursor()
+cur.execute("INSERT INTO t VALUES (1)")        # first statement opens the transaction
+cur.execute("UPDATE u SET n = n + 1")
+with conn.execute_arrow_query("SELECT * FROM t") as results:  # runs in the same transaction
+    ...
+conn.commit()                                  # or conn.rollback()
+```
+
+Or scope one transaction with `with conn.transaction(): ...`, which commits when the block
+ends, rolls back if it raises, and restores `autocommit`.
+
+- Every cursor and `execute_arrow_query()` call of the connection share its transaction. Its
+  statements run one at a time: each waits until the previous one completed, also across
+  threads.
+- Whether a statement sees the transaction's own uncommitted writes depends on the storage:
+  Iceberg tables do not support it yet.
+- `cursor.rowcount` is `-1` for DML/DDL. The server reports result rows, not rows affected.
+- After a statement fails, the driver refuses further statements (`InternalError`, SQLSTATE
+  `25P02`) until `rollback()`. `commit()` then rolls back and raises `OperationalError`
+  (SQLSTATE `40000`).
+- A commit rejected for a write conflict raises `OperationalError` (SQLSTATE `40001`): rerun
+  the whole transaction. A commit that got no response raises `OperationalError` (SQLSTATE
+  `08007`) because its outcome is unknown. Commits are never retried.
+- `close()` and `with conn:` (which closes) roll back an open transaction. If a statement is
+  still running on another thread after a few seconds, `close()` leaves the transaction to
+  expire on the server instead.
+- Use `autocommit`, `commit()` and `rollback()` rather than `BEGIN`/`COMMIT`/`ROLLBACK`/
+  `SAVEPOINT` SQL, which raises `ProgrammingError`.
+- Data Cloud connections (every other `auth_type`) stay read-only and `autocommit` must stay
+  `True` (passing or setting `False` raises `NotSupportedError`).
+
+This needs a Hyper with transaction support enabled. The driver sends `BEGIN`, `COMMIT` and
+`ROLLBACK` as statements to `/v3/query` with the query setting `v3_session_support=true`. The
+server returns a session token with each statement's final status. The driver sends the latest
+token with the next statement, as the `sessionToken` body field and in the `x-hyperdb-query-id`
+header that routes it to the node holding the transaction. A final status without a token means
+the server ended the transaction, and the next statement opens a new one. Polling, fetching and
+cancelling use the query id only. The body field and header are provisional until Hyper's HTTP
+API defines them.
 
 ## Authentication
 
@@ -426,8 +504,10 @@ This connector follows
 
 - `cursor()` — create a new cursor.
 - `close()` — close the connection.
-- `commit()` — no-op (read-only driver).
-- `rollback()` — no-op (read-only driver).
+- `autocommit` — `True` by default; `False` needs a client with transaction support (see
+  [Writes and transactions](#writes-and-transactions)).
+- `commit()` / `rollback()` — end the open transaction; no-ops while autocommit is on.
+- `transaction()` — context manager that runs a block in one transaction.
 
 #### Cursor
 
@@ -552,7 +632,8 @@ long strings as query parameters.
 
 `2.0.0b2` is intentionally scoped:
 
-1. **Read-only** — no `INSERT`, `UPDATE`, `DELETE`, or DDL operations.
+1. **Read-only against Data Cloud** — no `INSERT`, `UPDATE`, `DELETE`, or DDL
+   through the Data Cloud auth types. Local endpoints (`auth_type="none"`) accept writes.
 2. **No streaming** — results buffer in memory (chunked pagination keeps
    memory bounded but does not stream row-by-row).
 3. **Synchronous API only** — async client is on the V2 roadmap.

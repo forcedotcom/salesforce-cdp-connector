@@ -57,6 +57,7 @@ from .metadata import DataCloudTable, Field
 
 # Import and expose query status structure (used by Cursor.get_query_status)
 from .api.models import QueryStatus
+from ._arrow import ArrowBatchReader
 
 # Import connection
 from .api.client import build_user_agent
@@ -75,7 +76,7 @@ from .auth.oauth import (
 from .http_options import HttpOptions
 from .auth.direct_token import DirectCdpTokenProvider
 from .auth.token_exchanger import DataCloudTokenExchanger
-from .api.protocol import QueryClient
+from .api.protocol import QueryClient, TransactionalQueryClient
 from .api.local_client import LocalClient
 
 
@@ -108,6 +109,7 @@ def connect(
     timeout: float = HttpOptions.DEFAULT_TIMEOUT_SECONDS,
     headers: Union[Mapping[str, str], Callable[[], Mapping[str, str]], None] = None,
     databases: Optional[list] = None,
+    autocommit: bool = True,
 ) -> Connection:
     """
     Create a connection to Salesforce Data Cloud.
@@ -148,6 +150,9 @@ def connect(
             request, so per-query values can come from a contextvars.ContextVar.
         databases: "none" auth type only. Databases to attach, e.g.
             [{"path": "/data/a.hyper", "alias": "a"}].
+        autocommit: True (default) commits each statement on its own. False groups
+            statements into a transaction ended by commit() or rollback(); it needs
+            the "none" auth type. See Connection.autocommit.
         user_agent: Optional caller identifier appended to the driver's
                     User-Agent header (e.g. "my-app/1.0"). The header sent is
                     "salesforce-cdp-connector/{version} {user_agent}".
@@ -171,6 +176,7 @@ def connect(
             if timeout is not positive, or if user_agent or workload is not a
             printable ASCII string
         OperationalError: If authentication fails
+        NotSupportedError: If autocommit is False with an auth type other than "none"
 
     Examples:
         # Username/Password authentication
@@ -239,10 +245,15 @@ def connect(
             query_settings=query_settings,
             http=http,
         )
-        return Connection(client=client, dataspace=dataspace, workload=workload, user_agent=user_agent)
+        return Connection(
+            client=client, dataspace=dataspace, workload=workload, user_agent=user_agent, autocommit=autocommit
+        )
 
     if headers is not None or databases is not None:
         raise ValueError('headers and databases are only used with auth_type="none"')
+    # Data Cloud connections are read-only: reject before any login or token exchange.
+    if autocommit is not True:
+        raise NotSupportedError('Transactions need auth_type="none"; autocommit must stay True')
 
     # A pre-minted CDP token needs no authenticator or token exchange.
     if auth_type == "cdp_token":
@@ -343,6 +354,7 @@ __all__ = [
     "connect",
     "Connection",
     "QueryClient",
+    "TransactionalQueryClient",
     "LocalClient",
     # Exceptions
     "Error",
@@ -366,6 +378,7 @@ __all__ = [
     "Field",
     # Query status structure
     "QueryStatus",
+    "ArrowBatchReader",
     # Authenticators (advanced usage)
     "UsernamePasswordAuthenticator",
     "JWTAuthenticator",
