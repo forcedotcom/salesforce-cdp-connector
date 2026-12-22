@@ -672,6 +672,46 @@ def test_transaction_block_refuses_to_nest_in_an_open_transaction():
     assert conn.autocommit is False
 
 
+@responses.activate
+def test_transaction_block_refuses_to_nest_before_its_first_statement():
+    # BEGIN is lazy, so the outer block has no server transaction yet.
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_ok()
+    conn = _connect()
+
+    with conn.transaction():
+        with pytest.raises(ProgrammingError, match="cannot be nested"):
+            with conn.transaction():
+                pass
+        assert conn.autocommit is False
+        conn.cursor().execute("SELECT 1")
+        conn.cursor().execute("SELECT 2")
+
+    assert _sql_sent() == ["BEGIN", "SELECT 1", "SELECT 2", "COMMIT"]
+    assert conn.autocommit is True
+
+
+@responses.activate
+def test_autocommit_cannot_change_inside_a_transaction_block():
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_ok()
+    conn = _connect()
+
+    with conn.transaction():
+        with pytest.raises(ProgrammingError, match="inside a transaction"):
+            conn.autocommit = True
+        conn.autocommit = False  # same value: allowed
+        conn.cursor().execute("SELECT 1")
+
+    assert _sql_sent() == ["BEGIN", "SELECT 1", "COMMIT"]
+    assert conn.autocommit is True
+    conn.autocommit = False  # the block no longer holds it
+    assert conn.autocommit is False
+
+
 # --- SQL guard --------------------------------------------------------------
 
 

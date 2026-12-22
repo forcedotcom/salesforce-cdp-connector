@@ -109,10 +109,13 @@ class Connection:
         # next is sent on the transaction, and commit()/rollback() wait for it.
         # Taken before _txn_lock, never after.
         self._statement_lock = threading.Lock()
-        # Guards _txn and _autocommit; held across begin_transaction().
+        # Guards _txn, _autocommit and _in_transaction_block; held across begin_transaction().
         self._txn_lock = threading.Lock()
         self._txn: Optional[_Transaction] = None
         self._autocommit = autocommit
+        # True for the whole of a transaction() block, including before its first
+        # statement opens the server transaction (when _txn is still None).
+        self._in_transaction_block = False
 
     def _check_closed(self):
         """Raise InterfaceError if connection is closed."""
@@ -148,8 +151,8 @@ class Connection:
         (for example, several queries that see the same snapshot).
 
         Raises (on assignment):
-            ProgrammingError: Changing the value while a transaction is open,
-                or assigning a non-bool
+            ProgrammingError: Changing the value while a transaction is open or
+                inside a transaction() block, or assigning a non-bool
             InterfaceError: If connection is closed
         """
         return self._autocommit
@@ -159,10 +162,13 @@ class Connection:
         self._check_closed()
         _check_autocommit(value)
         with self._txn_lock:
-            if value != self._autocommit and self._txn is not None:
-                raise ProgrammingError(
-                    "Cannot change autocommit while a transaction is open; call commit() or rollback() first"
-                )
+            if value != self._autocommit:
+                if self._in_transaction_block:
+                    raise ProgrammingError("Cannot change autocommit inside a transaction() block")
+                if self._txn is not None:
+                    raise ProgrammingError(
+                        "Cannot change autocommit while a transaction is open; call commit() or rollback() first"
+                    )
             self._autocommit = value
 
     def _run_in_transaction(self, statement: Callable[[Dict[str, str]], Tuple[_T, QueryStatus]]) -> _T:
@@ -309,8 +315,9 @@ class Connection:
     def transaction(self) -> Iterator["Connection"]:
         """Run a block in one transaction: commit when it ends, roll back if it raises.
 
-        Turns autocommit off for the block and restores it afterwards. An error
-        from the rollback is dropped so the block's own exception propagates.
+        Turns autocommit off for the block and restores it afterwards; autocommit
+        cannot be changed inside the block. An error from the rollback is dropped
+        so the block's own exception propagates.
 
         Example:
             with conn.transaction():
@@ -318,13 +325,18 @@ class Connection:
                 cur.execute("SELECT sum(total) FROM orders")
 
         Raises:
-            ProgrammingError: If a transaction is already open
+            ProgrammingError: If a transaction is already open, or the block is
+                nested in another transaction() block
         """
         self._check_closed()
-        if self._txn is not None:
-            raise ProgrammingError("A transaction is already open; call commit() or rollback() first")
-        previous = self._autocommit
-        self.autocommit = False
+        with self._txn_lock:
+            if self._in_transaction_block:
+                raise ProgrammingError("transaction() blocks cannot be nested")
+            if self._txn is not None:
+                raise ProgrammingError("A transaction is already open; call commit() or rollback() first")
+            previous = self._autocommit
+            self._autocommit = False
+            self._in_transaction_block = True
         try:
             yield self
         except BaseException:
@@ -336,8 +348,10 @@ class Connection:
         else:
             self.commit()
         finally:
-            if not self._closed and self._txn is None:
-                self.autocommit = previous
+            with self._txn_lock:
+                self._in_transaction_block = False
+                if not self._closed and self._txn is None:
+                    self._autocommit = previous
 
     def list_tables(
         self,
