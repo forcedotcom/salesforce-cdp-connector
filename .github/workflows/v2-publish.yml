@@ -80,8 +80,38 @@ jobs:
           name: dist
           path: salesforce_datacloud_connector/dist/
 
-  publish:
+  # Runs tests/test_e2e_live_org.py against a real Data Cloud tenant using the
+  # exact wheel about to be published; publishing waits for it to pass.
+  integration-test:
     needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG_NAME }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: astral-sh/setup-uv@v7
+      - run: uv python install 3.11
+      # A clean venv, and a test directory outside the source tree, so the test
+      # imports the wheel and only the dependencies the wheel declares.
+      - name: Run live-org test against the wheel
+        env:
+          DATACLOUD_ORG_DOMAIN_URL: ${{ secrets.DATACLOUD_ORG_DOMAIN_URL }}
+          DATACLOUD_CLIENT_ID: ${{ secrets.DATACLOUD_CLIENT_ID }}
+          DATACLOUD_CLIENT_SECRET: ${{ secrets.DATACLOUD_CLIENT_SECRET }}
+        run: |
+          uv venv "$RUNNER_TEMP/wheel-venv" --python 3.11
+          uv pip install --python "$RUNNER_TEMP/wheel-venv" dist/*.whl "pytest>=7.4.0"
+          mkdir "$RUNNER_TEMP/live-org-test"
+          cp salesforce_datacloud_connector/tests/test_e2e_live_org.py "$RUNNER_TEMP/live-org-test/"
+          cd "$RUNNER_TEMP/live-org-test"
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pytest -p no:cacheprovider -o "markers=e2e: live-org test" -v -rs test_e2e_live_org.py
+
+  publish:
+    needs: [build, integration-test]
     runs-on: ubuntu-latest
     environment: pypi-v2
     permissions:
