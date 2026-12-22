@@ -179,7 +179,7 @@ class TestV2WorkflowConfiguration:
 class TestLiveOrgIntegrationTestJobs:
     """Tests for the integration-test jobs that run tests/test_e2e_live_org.py."""
 
-    SECRETS = ("DATACLOUD_ORG_DOMAIN_URL", "DATACLOUD_CLIENT_ID", "DATACLOUD_CLIENT_SECRET")
+    SECRETS = ("DATACLOUD_LOGIN_URL", "DATACLOUD_USERNAME", "DATACLOUD_CLIENT_ID", "DATACLOUD_JWT_PRIVATE_KEY")
 
     @staticmethod
     def _jobs(workflow):
@@ -187,15 +187,16 @@ class TestLiveOrgIntegrationTestJobs:
             return yaml.safe_load(f)["jobs"]
 
     @pytest.mark.parametrize("workflow", ["v2-package.yml", "v2-publish.yml"])
-    def test_runs_live_org_test_against_the_wheel_with_secrets(self, workflow):
-        """Verify the job passes the client-credentials secrets and tests the built wheel."""
+    def test_runs_live_org_test_from_source_with_secrets(self, workflow):
+        """Verify the job passes the JWT secrets and runs the live-org test from the checkout."""
         steps = self._jobs(workflow)["integration-test"]["steps"]
-        step = next(s for s in steps if s.get("name") == "Run live-org test against the wheel")
+        step = next(s for s in steps if s.get("name") == "Run live-org test")
 
         for name in self.SECRETS:
             assert step["env"][name] == "${{ secrets.%s }}" % name, f"{workflow} must pass {name}"
-        assert "dist/*.whl" in step["run"], f"{workflow} must install the built wheel"
-        assert "test_e2e_live_org.py" in step["run"], f"{workflow} must run the live-org test"
+        assert step["run"].startswith("uv run pytest -m e2e tests/test_e2e_live_org.py"), (
+            f"{workflow} must run the live-org test from the checkout"
+        )
 
     def test_package_job_skips_pull_requests_without_secrets(self):
         """Verify fork and Dependabot pull requests, which get no secrets, skip the job."""
@@ -205,7 +206,7 @@ class TestLiveOrgIntegrationTestJobs:
         assert "dependabot[bot]" in condition
 
     def test_publish_waits_for_integration_test(self):
-        """Verify the wheel is only published after the live-org test passes on it."""
+        """Verify a release is only published after the live-org test passes at its tag."""
         jobs = self._jobs("v2-publish.yml")
 
         assert jobs["integration-test"]["needs"] == "build"

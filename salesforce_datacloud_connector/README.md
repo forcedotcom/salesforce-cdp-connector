@@ -566,9 +566,9 @@ uv run pytest -m "not e2e"
 # see tests/test_e2e_real_datacloud.py for the env vars it expects)
 uv run pytest
 
-# Just the live-org check CI runs against the built wheel (client credentials:
-# DATACLOUD_ORG_DOMAIN_URL, DATACLOUD_CLIENT_ID, DATACLOUD_CLIENT_SECRET;
-# see tests/test_e2e_live_org.py for the other flows)
+# Just the live-org check CI runs (JWT with an External Client App:
+# DATACLOUD_LOGIN_URL, DATACLOUD_USERNAME, DATACLOUD_CLIENT_ID,
+# DATACLOUD_JWT_PRIVATE_KEY; see tests/test_e2e_live_org.py for the other flows)
 uv run pytest -m e2e tests/test_e2e_live_org.py
 ```
 

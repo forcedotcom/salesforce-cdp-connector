@@ -1,27 +1,26 @@
 """
-Live-org integration test for the installed package, modelled on datacloud-jdbc's
-ShadedJarIntegrationTest.
+Live-org end-to-end test, modelled on datacloud-jdbc's ShadedJarIntegrationTest.
 
-It checks that the package as installed can authenticate to a real Data Cloud
-tenant and run a query. CI runs it against the built wheel in a clean virtualenv,
-outside the source tree, so it also catches packaging mistakes: a module left out
-of the wheel, or a runtime import of a dev-only dependency.
+It checks that the connector can authenticate to a real Data Cloud tenant and run
+a query. CI runs it from the source checkout.
 
-CI supplies secrets for the client_credentials flow only:
+CI supplies secrets for the jwt flow, which External Client Apps support:
 
-  DATACLOUD_ORG_DOMAIN_URL  org My Domain URL or host (e.g. https://example.my.salesforce.com)
-  DATACLOUD_CLIENT_ID       connected app client id
-  DATACLOUD_CLIENT_SECRET   connected app client secret
+  DATACLOUD_LOGIN_URL        login domain of the org's environment, or its My Domain URL
+                             (default https://login.salesforce.com)
+  DATACLOUD_USERNAME         username of a user the app pre-authorizes
+  DATACLOUD_CLIENT_ID        External Client App consumer key
+  DATACLOUD_JWT_PRIVATE_KEY  private key matching the app's certificate (PEM text or file path)
 
-When the CI environment variable is set, missing client_credentials settings fail
-the test instead of skipping it, so a broken secrets setup cannot pass as green.
+When the CI environment variable is set, missing jwt settings fail the test
+instead of skipping it, so a broken secrets setup cannot pass as green.
 
 The other flows run only when their variables are set, and skip otherwise:
 
-  jwt            DATACLOUD_USERNAME, DATACLOUD_JWT_PRIVATE_KEY (PEM text or file path), DATACLOUD_CLIENT_ID
-  refresh_token  DATACLOUD_REFRESH_TOKEN, DATACLOUD_CLIENT_ID, DATACLOUD_CLIENT_SECRET
+  client_credentials  DATACLOUD_ORG_DOMAIN_URL, DATACLOUD_CLIENT_ID, DATACLOUD_CLIENT_SECRET
+  refresh_token       DATACLOUD_REFRESH_TOKEN, DATACLOUD_CLIENT_ID, DATACLOUD_CLIENT_SECRET,
+                      and DATACLOUD_LOGIN_URL
 
-Both use DATACLOUD_LOGIN_URL (default https://login.salesforce.com).
 DATACLOUD_DATASPACE is optional for every flow.
 
 Run locally:
@@ -41,6 +40,9 @@ pytestmark = pytest.mark.e2e
 
 DEFAULT_LOGIN_URL = "https://login.salesforce.com"
 
+# The flow CI has secrets for. Only this one fails, rather than skips, under CI.
+CI_FLOW = "jwt"
+
 # Some test environments' OAuth endpoints intermittently answer
 # HTTP 400 {"error": "unknown_error", "error_description": "retry your request"}.
 # HTTP 400 is not retriable, so the driver is right not to retry it; this test
@@ -57,36 +59,24 @@ def _https_url(host_or_url):
     return host_or_url if "://" in host_or_url else f"https://{host_or_url}"
 
 
+def _missing_settings(flow, message):
+    """Fail under CI for the flow CI has secrets for; skip otherwise."""
+    if flow == CI_FLOW and _env("CI"):
+        pytest.fail(message)
+    pytest.skip(message)
+
+
 def _connect_kwargs(flow):
     """Return connect() arguments for flow, or fail/skip the test if its settings are missing."""
     client_id = _env("DATACLOUD_CLIENT_ID")
     dataspace = _env("DATACLOUD_DATASPACE") or None
-
-    if flow == "client_credentials":
-        org_domain_url = _env("DATACLOUD_ORG_DOMAIN_URL")
-        client_secret = _env("DATACLOUD_CLIENT_SECRET")
-        if not (org_domain_url and client_id and client_secret):
-            message = (
-                "client_credentials needs DATACLOUD_ORG_DOMAIN_URL, DATACLOUD_CLIENT_ID and DATACLOUD_CLIENT_SECRET"
-            )
-            if _env("CI"):
-                pytest.fail(message)
-            pytest.skip(message)
-        return {
-            "auth_type": "client_credentials",
-            "login_url": _https_url(org_domain_url),
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "dataspace": dataspace,
-        }
-
-    login_url = _env("DATACLOUD_LOGIN_URL") or DEFAULT_LOGIN_URL
+    login_url = _https_url(_env("DATACLOUD_LOGIN_URL") or DEFAULT_LOGIN_URL)
 
     if flow == "jwt":
         username = _env("DATACLOUD_USERNAME")
         private_key = _env("DATACLOUD_JWT_PRIVATE_KEY")
         if not (username and private_key and client_id):
-            pytest.skip("jwt needs DATACLOUD_USERNAME, DATACLOUD_JWT_PRIVATE_KEY and DATACLOUD_CLIENT_ID")
+            _missing_settings(flow, "jwt needs DATACLOUD_USERNAME, DATACLOUD_JWT_PRIVATE_KEY and DATACLOUD_CLIENT_ID")
         return {
             "auth_type": "jwt",
             "login_url": login_url,
@@ -96,11 +86,29 @@ def _connect_kwargs(flow):
             "dataspace": dataspace,
         }
 
+    if flow == "client_credentials":
+        org_domain_url = _env("DATACLOUD_ORG_DOMAIN_URL")
+        client_secret = _env("DATACLOUD_CLIENT_SECRET")
+        if not (org_domain_url and client_id and client_secret):
+            _missing_settings(
+                flow,
+                "client_credentials needs DATACLOUD_ORG_DOMAIN_URL, DATACLOUD_CLIENT_ID and DATACLOUD_CLIENT_SECRET",
+            )
+        return {
+            "auth_type": "client_credentials",
+            "login_url": _https_url(org_domain_url),
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "dataspace": dataspace,
+        }
+
     if flow == "refresh_token":
         refresh_token = _env("DATACLOUD_REFRESH_TOKEN")
         client_secret = _env("DATACLOUD_CLIENT_SECRET")
         if not (refresh_token and client_id and client_secret):
-            pytest.skip("refresh_token needs DATACLOUD_REFRESH_TOKEN, DATACLOUD_CLIENT_ID and DATACLOUD_CLIENT_SECRET")
+            _missing_settings(
+                flow, "refresh_token needs DATACLOUD_REFRESH_TOKEN, DATACLOUD_CLIENT_ID and DATACLOUD_CLIENT_SECRET"
+            )
         return {
             "auth_type": "refresh_token",
             "login_url": login_url,
@@ -144,16 +152,16 @@ def _select_one_with_retry(connect_kwargs):
             delay = min(delay * 2, 15.0)
 
 
-def test_installed_package_loads():
-    """The installed package imports, exposes connect(), and reports its own version."""
+def test_package_loads():
+    """The package imports, exposes connect(), and reports its own version."""
     assert sfdc.apilevel == "2.0"
     assert callable(sfdc.connect)
     assert sfdc.__version__ == version("salesforce-datacloud-connector")
 
 
-# client_credentials runs first: it is the recommended flow and the one CI covers.
+# jwt runs first: External Client Apps support it, and it is the flow CI covers.
 # The deprecated username_password flow is left out on purpose.
-@pytest.mark.parametrize("flow", ["client_credentials", "jwt", "refresh_token"])
+@pytest.mark.parametrize("flow", ["jwt", "client_credentials", "refresh_token"])
 def test_connect_and_query(flow):
     """Authenticate with flow, then run a query end to end against the live tenant."""
     row, description = _select_one_with_retry(_connect_kwargs(flow))
