@@ -712,6 +712,29 @@ def test_autocommit_cannot_change_inside_a_transaction_block():
     assert conn.autocommit is False
 
 
+@responses.activate
+def test_commit_and_rollback_cannot_be_called_inside_a_transaction_block():
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_ok()
+    conn = _connect()
+
+    with conn.transaction():
+        conn.cursor().execute("SELECT 1")
+        with pytest.raises(ProgrammingError, match="commits when it ends"):
+            conn.commit()
+        with pytest.raises(ProgrammingError, match="raise an exception"):
+            conn.rollback()
+        conn.cursor().execute("SELECT 2")
+
+    # Still one transaction, committed once by the block.
+    assert _sql_sent() == ["BEGIN", "SELECT 1", "SELECT 2", "COMMIT"]
+    conn.commit()  # allowed again once the block ends
+    conn.rollback()
+    assert len(responses.calls) == 4
+
+
 # --- SQL guard --------------------------------------------------------------
 
 

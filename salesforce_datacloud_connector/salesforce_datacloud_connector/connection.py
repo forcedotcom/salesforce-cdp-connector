@@ -267,6 +267,7 @@ class Connection:
 
         Raises:
             InterfaceError: If connection is closed
+            ProgrammingError: Inside a transaction() block, which commits when it ends
             OperationalError: If a statement in the transaction failed, so it
                 was rolled back instead (SQLSTATE 40000); if the server rejected
                 the commit, e.g. a conflict (SQLSTATE 40001: rerun the whole
@@ -274,6 +275,12 @@ class Connection:
                 unknown (SQLSTATE 08007)
             DatabaseError: Any other error the server returns for the commit
         """
+        self._check_closed()
+        if self._in_transaction_block:
+            raise ProgrammingError("Cannot call commit() inside a transaction() block; the block commits when it ends")
+        self._commit()
+
+    def _commit(self):
         self._check_closed()
         with self._statement_lock:  # wait for a statement still running on another thread
             txn = self._take_transaction()
@@ -302,9 +309,19 @@ class Connection:
 
         Raises:
             InterfaceError: If connection is closed
+            ProgrammingError: Inside a transaction() block, which rolls back if
+                an exception leaves it
             DatabaseError: If the server fails the rollback, e.g. because the
                 transaction already expired
         """
+        self._check_closed()
+        if self._in_transaction_block:
+            raise ProgrammingError(
+                "Cannot call rollback() inside a transaction() block; raise an exception to roll the block back"
+            )
+        self._rollback()
+
+    def _rollback(self):
         self._check_closed()
         with self._statement_lock:  # wait for a statement still running on another thread
             txn = self._take_transaction()
@@ -315,9 +332,10 @@ class Connection:
     def transaction(self) -> Iterator["Connection"]:
         """Run a block in one transaction: commit when it ends, roll back if it raises.
 
-        Turns autocommit off for the block and restores it afterwards; autocommit
-        cannot be changed inside the block. An error from the rollback is dropped
-        so the block's own exception propagates.
+        Turns autocommit off for the block and restores it afterwards. Inside the
+        block, autocommit cannot be changed and commit()/rollback() raise, so the
+        block stays one transaction. An error from the rollback is dropped so the
+        block's own exception propagates.
 
         Example:
             with conn.transaction():
@@ -326,7 +344,8 @@ class Connection:
 
         Raises:
             ProgrammingError: If a transaction is already open, or the block is
-                nested in another transaction() block
+                nested in another transaction() block; inside the block, from
+                commit(), rollback() or changing autocommit
         """
         self._check_closed()
         with self._txn_lock:
@@ -341,12 +360,12 @@ class Connection:
             yield self
         except BaseException:
             try:
-                self.rollback()
+                self._rollback()
             except Error:
                 pass
             raise
         else:
-            self.commit()
+            self._commit()
         finally:
             with self._txn_lock:
                 self._in_transaction_block = False

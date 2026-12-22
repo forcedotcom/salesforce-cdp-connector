@@ -394,6 +394,9 @@ with conn.transaction():
 
 - `autocommit` is keyword-only in `connect()` and can also be set on the
   connection (`conn.autocommit = False`), but not while a transaction is open.
+- A `transaction()` block stays one transaction: inside it, `commit()`,
+  `rollback()`, changing `autocommit`, and a nested `transaction()` raise
+  `ProgrammingError`. Raise an exception to roll the block back.
 - The first statement after autocommit is turned off, or after `commit()` /
   `rollback()`, opens the transaction. Every cursor of the connection runs in
   it, one statement at a time, even across threads.
