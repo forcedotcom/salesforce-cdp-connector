@@ -33,7 +33,9 @@ updates:
     open-pull-requests-limit: 5
 
   # V2 Python dependencies (active, subdirectory)
-  - package-ecosystem: "pip"
+  # Uses the uv ecosystem so uv.lock is updated together with pyproject.toml
+  # (the pip ecosystem leaves uv.lock stale and CI's `uv sync --locked` fails).
+  - package-ecosystem: "uv"
     directory: "/salesforce_datacloud_connector"
     schedule:
       interval: "weekly"

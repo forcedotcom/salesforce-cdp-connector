@@ -32,19 +32,18 @@ class TestDependabotConfiguration:
         assert "version" in config, "Missing 'version' key"
         assert config["version"] == 2, "Dependabot version must be 2"
 
-    def test_dependabot_has_v1_and_v2_pip_updates(self):
-        """Verify Dependabot configures separate updates for v1 (root) and v2 (subdir)."""
+    def test_dependabot_has_v1_and_v2_python_updates(self):
+        """Verify Dependabot configures separate updates for v1 (root, pip) and v2 (subdir, uv)."""
         dependabot_path = REPO_ROOT / ".github" / "dependabot.yml"
         with open(dependabot_path, "r") as f:
             config = yaml.safe_load(f)
 
         assert "updates" in config, "Missing 'updates' key"
-        pip_updates = [u for u in config["updates"] if u["package-ecosystem"] == "pip"]
-        assert len(pip_updates) >= 2, "Expected at least 2 pip update configurations (v1 + v2)"
-
-        directories = {u["directory"] for u in pip_updates}
-        assert "/" in directories, "Missing v1 pip updates (root directory)"
-        assert "/salesforce_datacloud_connector" in directories, "Missing v2 pip updates (subdir)"
+        updates = {(u["package-ecosystem"], u["directory"]) for u in config["updates"]}
+        assert ("pip", "/") in updates, "Missing v1 pip updates (root directory)"
+        # v2 uses the uv ecosystem so uv.lock is updated with pyproject.toml;
+        # the pip ecosystem leaves it stale and `uv sync --locked` fails in CI.
+        assert ("uv", "/salesforce_datacloud_connector") in updates, "Missing v2 uv updates (subdir)"
 
     def test_dependabot_v1_ignores_major_updates(self):
         """Verify v1 (deprecated) ignores major version updates."""
@@ -116,7 +115,7 @@ class TestDependabotConfiguration:
 
         # No trailing colon: Dependabot adds ": " itself, giving "deps(v2): bump ...".
         assert prefixes.get("pip:/", "") == "deps(v1)", "V1 prefix must be 'deps(v1)'"
-        assert prefixes.get("pip:/salesforce_datacloud_connector", "") == "deps(v2)", "V2 prefix must be 'deps(v2)'"
+        assert prefixes.get("uv:/salesforce_datacloud_connector", "") == "deps(v2)", "V2 prefix must be 'deps(v2)'"
         assert prefixes.get("github-actions:/", "") == "deps(actions)", "Actions prefix must be 'deps(actions)'"
 
 
