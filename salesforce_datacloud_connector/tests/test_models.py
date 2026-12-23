@@ -429,22 +429,15 @@ def test_decode_signed_decimal_column_starts_at_the_chunk_offset(arrow_type, byt
     assert _decode_signed_decimal_column(column, 2, byte_width) == values[1:5]
 
 
-def test_query_response_from_arrow_bytes_rows_need_no_conversion():
-    """Arrow decoding already yields final Python values, so the response tells
-    the cursor not to convert them again."""
+def test_query_response_from_arrow_bytes_rows_are_tuples():
+    """Arrow decoding yields each row as a tuple of final Python values, which
+    the cursor hands out as they are."""
     raw = build_arrow_ipc_bytes([pa.field("n", pa.int64()), pa.field("s", pa.string())], [(1, "a")])
 
     response = QueryResponse.from_arrow_bytes(raw)
 
-    assert response.needs_conversion is False
+    assert response.data == [(1, "a")]
     assert type(response.data[0]) is tuple
-
-
-def test_query_response_built_directly_needs_conversion():
-    """Rows built any other way keep the cursor's per-value conversion."""
-    response = QueryResponse(data=[["30"]], metadata=[ColumnMetadata(name="n", type="integer")], returned_rows=1)
-
-    assert response.needs_conversion is True
 
 
 def test_query_response_from_arrow_bytes_zero_columns_keeps_row_count():

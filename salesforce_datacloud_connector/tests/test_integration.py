@@ -97,10 +97,10 @@ def test_end_to_end_sync_query():
 @responses.activate
 def test_end_to_end_arrow_default_comprehensive_type_palette():
     """Test the complete connect → execute → fetch flow over Arrow
-    across a broad type palette, confirming ColumnMetadata.type and
-    convert_datacloud_value agree end to end for every type reachable only
-    via Arrow's physical type system (smallint/oid/float4/float8/bytea/
-    interval)."""
+    across a broad type palette, confirming ColumnMetadata.type and the
+    decoded Python values are right end to end for every type reachable
+    only via Arrow's physical type system (smallint/oid/float4/float8/
+    bytea/interval)."""
     responses.add(
         responses.POST,
         "https://test.salesforce.com/services/oauth2/token",

@@ -6,7 +6,7 @@ These models represent the structure of API responses from the Query API endpoin
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import nanoarrow as na
 
@@ -281,22 +281,19 @@ class QueryResponse:
     Complete response from a query execution or result fetch.
 
     Attributes:
-        data: List of rows, where each row is a sequence of values (a tuple
-            when decoded from Arrow)
+        data: List of rows, each a tuple of final Python values. Rows come
+            only from from_arrow_bytes()/from_arrow_array(), whose Arrow
+            decoding already yields those values, so the cursor hands them
+            out without converting them.
         metadata: List of column metadata
         returned_rows: Number of rows returned in this response
         status: Query status information (optional, not present in all responses)
-        needs_conversion: Whether the cursor must convert each value to its
-            Python type. from_arrow_bytes() sets False: Arrow decoding already
-            yields the final Python values, so converting them again only
-            costs time.
     """
 
-    data: List[Sequence[Any]]
+    data: List[Tuple[Any, ...]]
     metadata: List[ColumnMetadata]
     returned_rows: int
     status: Optional[QueryStatus] = None
-    needs_conversion: bool = True
 
     @classmethod
     def from_arrow_bytes(cls, raw: bytes, status: Optional[QueryStatus] = None) -> "QueryResponse":
@@ -358,14 +355,13 @@ class QueryResponse:
         except (OverflowError, ValueError) as e:
             # e.g. a date or timestamp outside the range Python can represent
             raise DataError(f"Cannot decode a result value: {e}") from e
-        rows: List[Sequence[Any]] = list(zip(*columns)) if columns else [()] * len(array)
+        rows: List[Tuple[Any, ...]] = list(zip(*columns)) if columns else [()] * len(array)
 
         return cls(
             data=rows,
             metadata=metadata,
             returned_rows=len(rows),
             status=status,
-            needs_conversion=False,
         )
 
 

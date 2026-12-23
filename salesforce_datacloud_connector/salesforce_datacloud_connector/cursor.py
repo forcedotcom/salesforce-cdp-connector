@@ -6,12 +6,12 @@ The Cursor class executes queries and manages result retrieval.
 
 import re
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .api.client import DataCloudQueryClient
 from .api.models import ColumnMetadata, QueryResponse, QueryStatus, ResultChunk
-from .exceptions import DataError, Error, InterfaceError, NotSupportedError, OperationalError, ProgrammingError
-from .types import build_description_tuple, convert_datacloud_value
+from .exceptions import Error, InterfaceError, NotSupportedError, OperationalError, ProgrammingError
+from .types import build_description_tuple
 
 # Leading whitespace and SQL comments, which the server ignores before the first keyword.
 _LEADING_NOISE = re.compile(r"(?:\s+|/\*.*?\*/|--[^\n]*)*", re.DOTALL)
@@ -78,11 +78,10 @@ class Cursor:
         self._client = client
         self._query_id: Optional[str] = None
         self._metadata: List[ColumnMetadata] = []
-        self._buffer: List[Sequence[Any]] = []  # Current chunk buffer
+        # Current chunk's rows: tuples of final Python values, decoded from Arrow
+        # (see QueryResponse.data), so they are handed out as they are.
+        self._buffer: List[Tuple[Any, ...]] = []
         self._buffer_offset: int = 0  # Position in current buffer
-        # False when the buffer holds rows decoded from Arrow, which are
-        # already tuples of final Python values (see QueryResponse.needs_conversion).
-        self._buffer_needs_conversion: bool = True
         self._total_row_count: int = 0  # Total rows in result set
         self._fetched_rows: int = 0  # Total rows fetched from server
         # The next chunk, being fetched in the background (see _start_prefetch).
@@ -213,7 +212,6 @@ class Cursor:
         """Make the response's rows the current buffer."""
         self._buffer = response.data
         self._buffer_offset = 0
-        self._buffer_needs_conversion = response.needs_conversion
 
     def _take(self, size: Optional[int]) -> List[Tuple[Any, ...]]:
         """
@@ -229,40 +227,9 @@ class Cursor:
                 if not self._buffer:
                     break
             end = len(self._buffer) if size is None else min(len(self._buffer), self._buffer_offset + size - len(rows))
-            if self._buffer_needs_conversion:
-                # One row at a time, so a value that fails to convert leaves
-                # the cursor just past that row, as fetchone() always has.
-                while self._buffer_offset < end:
-                    row = self._buffer[self._buffer_offset]
-                    self._buffer_offset += 1
-                    rows.append(self._convert_row(row))
-            else:
-                rows.extend(self._buffer[self._buffer_offset : end])
-                self._buffer_offset = end
+            rows.extend(self._buffer[self._buffer_offset : end])
+            self._buffer_offset = end
         return rows
-
-    def _convert_row(self, row: Sequence[Any]) -> Tuple[Any, ...]:
-        """
-        Convert a row from API format to Python types.
-
-        Args:
-            row: Raw row data from API
-
-        Returns:
-            Tuple of converted values
-        """
-        converted = []
-        for i, value in enumerate(row):
-            if i < len(self._metadata):
-                col = self._metadata[i]
-                try:
-                    converted_value = convert_datacloud_value(value, col.type, col.precision, col.scale)
-                except ValueError as e:
-                    raise DataError(f"Column {col.name!r}: {e}") from e
-                converted.append(converted_value)
-            else:
-                converted.append(value)
-        return tuple(converted)
 
     def execute(
         self,
@@ -603,10 +570,10 @@ class Cursor:
         Raises:
             StopIteration: When no more rows
         """
-        # Fast path for rows decoded from Arrow: hand out the buffered tuple
-        # directly. close() and a new execute() empty the buffer, so a closed
-        # or reset cursor still goes through fetchone() and its checks.
-        if not self._buffer_needs_conversion and self._buffer_offset < len(self._buffer):
+        # Fast path: hand out the buffered tuple directly. close() and a new
+        # execute() empty the buffer, so a closed or reset cursor still goes
+        # through fetchone() and its checks.
+        if self._buffer_offset < len(self._buffer):
             row = self._buffer[self._buffer_offset]
             self._buffer_offset += 1
             return row
