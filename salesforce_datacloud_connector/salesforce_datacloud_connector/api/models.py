@@ -6,7 +6,7 @@ These models represent the structure of API responses from the Query API endpoin
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import nanoarrow as na
 
@@ -317,10 +317,31 @@ class QueryResponse:
         Returns:
             QueryResponse instance
         """
-        with na.ArrayStream.from_readable(raw) as stream:
-            schema = stream.schema
-            array = stream.read_all()
+        schema, array = cls.read_arrow_stream(raw)
+        return cls.from_arrow_array(schema, array, status)
 
+    @staticmethod
+    def read_arrow_stream(raw: bytes) -> Tuple["na.Schema", "na.Array"]:
+        """
+        Read an Arrow IPC stream into a nanoarrow schema and array.
+
+        This is the cheap half of from_arrow_bytes(): it copies the stream's
+        buffers but builds no Python values, and len(array) is the row count.
+        """
+        with na.ArrayStream.from_readable(raw) as stream:
+            return stream.schema, stream.read_all()
+
+    @classmethod
+    def from_arrow_array(
+        cls, schema: "na.Schema", array: "na.Array", status: Optional[QueryStatus] = None
+    ) -> "QueryResponse":
+        """
+        Decode the schema and array from read_arrow_stream() into rows of Python values.
+
+        Raises:
+            DataError: If a value cannot be represented in Python (e.g. a date
+                beyond year 9999)
+        """
         metadata = [ColumnMetadata.from_arrow_field(field) for field in schema.fields]
         # Decode one column at a time and zip the columns into row tuples:
         # far cheaper than building a Python tuple per row and then patching
@@ -346,3 +367,25 @@ class QueryResponse:
             status=status,
             needs_conversion=False,
         )
+
+
+@dataclass(frozen=True)
+class ResultChunk:
+    """
+    One page of query results, read off the wire but not yet decoded into Python rows.
+
+    The cursor reads row_count to work out where the next page starts, so it
+    can request that page before it pays for decode().
+
+    Attributes:
+        row_count: Number of rows in the page
+        decode: Builds the QueryResponse for the page
+    """
+
+    row_count: int
+    decode: Callable[[], QueryResponse]
+
+    @classmethod
+    def of(cls, response: QueryResponse) -> "ResultChunk":
+        """Wrap an already-decoded response."""
+        return cls(len(response.data), lambda: response)

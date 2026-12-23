@@ -6,15 +6,50 @@ The Cursor class executes queries and manages result retrieval.
 
 import re
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .api.client import DataCloudQueryClient
-from .api.models import ColumnMetadata, QueryResponse, QueryStatus
+from .api.models import ColumnMetadata, QueryResponse, QueryStatus, ResultChunk
 from .exceptions import DataError, Error, InterfaceError, NotSupportedError, OperationalError, ProgrammingError
 from .types import build_description_tuple, convert_datacloud_value
 
 # Leading whitespace and SQL comments, which the server ignores before the first keyword.
 _LEADING_NOISE = re.compile(r"(?:\s+|/\*.*?\*/|--[^\n]*)*", re.DOTALL)
+
+# Rows asked for per /rows request; the server's byte limit decides the actual page size.
+_CHUNK_ROW_LIMIT = 1000000
+
+
+class _ChunkPrefetch:
+    """
+    Fetches one result chunk on a background thread, so the wait for it
+    overlaps the caller's work on the chunk before it.
+    """
+
+    def __init__(self, fetch: Callable[[], ResultChunk], query_id: str, offset: int):
+        self.query_id = query_id
+        self.offset = offset
+        self._chunk: Optional[ResultChunk] = None
+        self._error: Optional[BaseException] = None
+        self._done = threading.Event()
+        # A daemon thread, so a prefetch nobody collects never holds up interpreter exit.
+        threading.Thread(target=self._run, args=(fetch,), name="datacloud-prefetch", daemon=True).start()
+
+    def _run(self, fetch: Callable[[], ResultChunk]):
+        try:
+            self._chunk = fetch()
+        except BaseException as e:  # raised again by result(), in the caller's thread
+            self._error = e
+        finally:
+            self._done.set()
+
+    def result(self) -> ResultChunk:
+        """Wait for the chunk, and raise whatever fetching it raised."""
+        self._done.wait()
+        if self._error is not None:
+            raise self._error
+        assert self._chunk is not None
+        return self._chunk
 
 
 class Cursor:
@@ -27,6 +62,11 @@ class Cursor:
 
     # Cursor attributes per DB-API 2.0
     arraysize = 1  # Default number of rows to fetch with fetchmany()
+    # Extension: set True to fetch the next chunk of a multi-chunk result on a
+    # background thread while the current one is read. Off by default, because
+    # it uses the connection's HTTP session from a second thread and can
+    # download one chunk (up to 20 MB) that is never read.
+    prefetch = False
 
     def __init__(self, client: DataCloudQueryClient):
         """
@@ -45,6 +85,8 @@ class Cursor:
         self._buffer_needs_conversion: bool = True
         self._total_row_count: int = 0  # Total rows in result set
         self._fetched_rows: int = 0  # Total rows fetched from server
+        # The next chunk, being fetched in the background (see _start_prefetch).
+        self._prefetch: Optional[_ChunkPrefetch] = None
         self._description: Optional[List[Tuple]] = None
         self._rowcount: int = -1
         self._closed: bool = False
@@ -101,6 +143,7 @@ class Cursor:
         self._buffer_offset = 0
         self._total_row_count = 0
         self._fetched_rows = 0
+        self._prefetch = None
         self._rowcount = -1
 
     def _build_description(self):
@@ -114,7 +157,8 @@ class Cursor:
         """
         Fetch the next chunk of results from the server.
 
-        Updates _buffer, _buffer_offset, and _fetched_rows.
+        Updates _buffer, _buffer_offset, and _fetched_rows, and starts
+        fetching the chunk after it (see _start_prefetch).
         """
         # Calculate offset for next chunk
         offset = self._fetched_rows
@@ -125,29 +169,45 @@ class Cursor:
             self._buffer_offset = 0
             return
 
-        # Fetch chunk from server. omit_schema is requested but the server
-        # does not currently honor it (see DataCloudQueryClient.fetch_results),
-        # so metadata is always present here -- which is exactly what lets us
-        # recover it below when execute()'s initial POST had none.
-        response = self._client.fetch_results(
-            query_id=self._query_id,
-            offset=offset,
-            row_limit=1000000,  # Large limit, server determines actual chunk
-            omit_schema=True,
-        )
+        # Use the prefetched chunk if it is the one needed. If an earlier
+        # chunk failed to decode, offset has not moved and the prefetch is
+        # for a later chunk, so it is dropped and this chunk fetched again.
+        prefetch, self._prefetch = self._prefetch, None
+        if prefetch is not None and prefetch.query_id == self._query_id and prefetch.offset == offset:
+            chunk = prefetch.result()
+        else:
+            chunk = self._client.fetch_result_chunk(self._query_id, offset=offset, row_limit=_CHUNK_ROW_LIMIT)
+
+        # The next chunk starts where this one ends, so request it before
+        # paying for this one's decode.
+        if chunk.row_count:
+            self._start_prefetch(offset + chunk.row_count)
+        response = chunk.decode()
 
         # execute() can leave self._metadata empty: under ADAPTIVE transfer
         # mode, a still-running query's initial POST response has no Arrow
         # binary part yet, so there's no schema to read (see
-        # DataCloudQueryClient.execute_query). This first fetch_results call
-        # is the earliest point a schema becomes available -- capture it and
-        # rebuild description so cursor.description isn't stuck at None.
+        # DataCloudQueryClient.execute_query). Every /rows page carries its
+        # schema, so the first one is the earliest point a schema becomes
+        # available -- capture it and rebuild description so
+        # cursor.description isn't stuck at None.
         if not self._metadata and response.metadata:
             self._metadata = response.metadata
             self._build_description()
 
         self._load_buffer(response)
         self._fetched_rows += len(response.data)
+
+    def _start_prefetch(self, offset: int):
+        """Start fetching the chunk at offset in the background, if prefetch is on and rows remain."""
+        if not self.prefetch or self._query_id is None or offset >= self._total_row_count:
+            return
+        client, query_id = self._client, self._query_id
+        self._prefetch = _ChunkPrefetch(
+            lambda: client.fetch_result_chunk(query_id, offset=offset, row_limit=_CHUNK_ROW_LIMIT),
+            query_id,
+            offset,
+        )
 
     def _load_buffer(self, response: QueryResponse):
         """Make the response's rows the current buffer."""
@@ -295,6 +355,7 @@ class Cursor:
             # Synchronous response - data is already available
             self._load_buffer(response)
             self._fetched_rows = len(response.data)
+            self._start_prefetch(self._fetched_rows)
         else:
             # Asynchronous response - need to poll until complete
             final_status = self._client.poll_until_complete(self._query_id)
@@ -426,8 +487,10 @@ class Cursor:
         The cursor is unusable after this call.
         """
         if not self._closed:
-            # Clean up resources
+            # Clean up resources. A prefetch still in flight finishes on its
+            # own thread and is discarded.
             self._buffer = []
+            self._prefetch = None
             self._metadata = []
             self._query_id = None
             self._closed = True

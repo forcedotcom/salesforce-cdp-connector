@@ -22,7 +22,7 @@ import requests
 
 from ..exceptions import Error, OperationalError, ProgrammingError, map_http_error_to_exception
 from ..http_options import HttpOptions
-from .models import QueryResponse, QueryStatus
+from .models import QueryResponse, QueryStatus, ResultChunk
 from .param_encoding import encode_parameter
 from .sql_params import pick_name, rewrite_named_parameters
 
@@ -365,15 +365,44 @@ class DataCloudQueryClient:
         query_id = status.get("queryId") if status else None
         return query_id if isinstance(query_id, str) and query_id else None
 
-    @staticmethod
-    def _arrow_from_response(response: requests.Response) -> QueryResponse:
+    @classmethod
+    def _arrow_from_response(cls, response: requests.Response) -> QueryResponse:
         """Parse an Arrow body; anything that is not a valid stream (HTML, truncated bytes, ...) is an OperationalError."""
+        return cls._chunk_from_response(response).decode()
+
+    @staticmethod
+    def _chunk_from_response(response: requests.Response) -> ResultChunk:
+        """
+        Read an Arrow body into a ResultChunk whose decode() builds the rows.
+
+        Anything that is not a valid stream (HTML, truncated bytes, ...) is an
+        OperationalError, whether reading the stream or decoding it finds it.
+        """
         try:
-            return QueryResponse.from_arrow_bytes(response.content)
+            schema, array = QueryResponse.read_arrow_stream(response.content)
         except Error:
             raise
         except Exception as e:
             raise _malformed_response(response, "Query response is not a valid Arrow stream") from e
+
+        # decode() keeps only what its error message needs, not the response:
+        # a prefetched page waiting to be read then holds the decoded stream
+        # (nanoarrow copies it) without also holding the raw body.
+        status_code, size = response.status_code, len(response.content)
+
+        def decode() -> QueryResponse:
+            try:
+                return QueryResponse.from_arrow_array(schema, array)
+            except Error:
+                raise
+            except Exception as e:
+                # The body read as an Arrow stream, so it is binary: report its size, as _body_excerpt() would.
+                raise OperationalError(
+                    f"Query response is not a valid Arrow stream (HTTP {status_code}): <binary body, {size} bytes>",
+                    status_code,
+                ) from e
+
+        return ResultChunk(len(array), decode)
 
     @staticmethod
     def _status_from_dict(data: Any, response: requests.Response) -> QueryStatus:
@@ -606,6 +635,20 @@ class DataCloudQueryClient:
         Raises:
             ProgrammingError: If offset is out of range (400)
             OperationalError: For network failures
+            DataError: If a value cannot be represented in Python
+        """
+        return self.fetch_result_chunk(query_id, offset=offset, row_limit=row_limit).decode()
+
+    def fetch_result_chunk(self, query_id: str, offset: int = 0, row_limit: int = 1000000) -> ResultChunk:
+        """
+        Fetch one page of results like fetch_results(), but leave decoding it to the caller.
+
+        The returned chunk's row_count is known at once and its decode() builds
+        the rows, so the cursor can request the next page, from a background
+        thread, before it decodes this one.
+
+        Raises:
+            Same as fetch_results(), except that decode() raises DataError.
         """
         url = f"{self._base_url}/{query_id}/rows"
         params = {
@@ -613,6 +656,7 @@ class DataCloudQueryClient:
             "limit": row_limit,
             "byteLimit": 20971520,  # 20MB default
         }
+        empty = ResultChunk.of(QueryResponse(data=[], metadata=[], returned_rows=0))
 
         try:
             response = self._make_request("GET", url, params=params, accept=_ARROW_MEDIA_TYPE)
@@ -621,15 +665,17 @@ class DataCloudQueryClient:
             # part yet still comes back 200 with an empty body rather than
             # a parseable (even if empty) IPC stream.
             if not response.content:
-                return QueryResponse(data=[], metadata=[], returned_rows=0)
-            return self._arrow_from_response(response)
+                return empty
+            return self._chunk_from_response(response)
         except OperationalError:
             raise
         except Exception as e:
-            # Handle "Request out of range" gracefully (400 error)
+            # Handle "Request out of range" gracefully (400 error). Decoding
+            # happens later, in decode(), so a value Python cannot represent
+            # ("year ... is out of range") raises DataError rather than
+            # passing for the end of the results.
             if "out of range" in str(e).lower():
-                # Return empty response
-                return QueryResponse(data=[], metadata=[], returned_rows=0)
+                return empty
             raise
 
     def cancel_query(self, query_id: str):

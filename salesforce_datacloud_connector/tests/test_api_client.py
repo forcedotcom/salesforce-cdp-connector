@@ -1559,6 +1559,73 @@ def test_fetch_results_400_request_out_of_range_returns_an_empty_response():
     assert response.returned_rows == 0
 
 
+def _arrow_with_a_date_python_cannot_hold():
+    """One date32 value past year 9999, which decodes to DataError("... out of range")."""
+    import io
+
+    schema = pa.schema([pa.field("d", pa.date32())])
+    sink = io.BytesIO()
+    with pa.ipc.new_stream(sink, schema) as writer:
+        writer.write_batch(pa.record_batch([pa.array([3_000_000], pa.int32()).view(pa.date32())], schema=schema))
+    return sink.getvalue()
+
+
+@responses.activate
+def test_fetch_results_value_out_of_range_for_python_raises_data_error():
+    """A page whose value can't be decoded is an error, not the end of the results."""
+    responses.add(responses.GET, _ROWS_URL, body=_arrow_with_a_date_python_cannot_hold(), status=200)
+
+    with pytest.raises(DataError, match="out of range"):
+        _client().fetch_results("query123", offset=0)
+
+
+@responses.activate
+def test_fetch_result_chunk_counts_rows_before_decoding_them():
+    responses.add(responses.GET, _ROWS_URL, body=_arrow_with_a_date_python_cannot_hold(), status=200)
+
+    chunk = _client().fetch_result_chunk("query123", offset=0)
+
+    assert chunk.row_count == 1
+    with pytest.raises(DataError, match="out of range"):
+        chunk.decode()
+
+
+def _arrow_response(body):
+    response = requests.Response()
+    response.status_code = 200
+    response._content = body
+    return response
+
+
+def test_result_chunk_does_not_keep_the_http_response_alive():
+    """A chunk waiting to be decoded holds the decoded stream, not the raw body as well."""
+    import gc
+    import weakref
+
+    response = _arrow_response(_GOOD_ARROW)
+    alive = weakref.ref(response)
+    chunk = DataCloudQueryClient._chunk_from_response(response)
+    del response
+    gc.collect()
+
+    assert alive() is None
+    assert chunk.decode().returned_rows == chunk.row_count
+
+
+def test_result_chunk_decode_failure_is_reported_by_body_size():
+    chunk = DataCloudQueryClient._chunk_from_response(_arrow_response(_GOOD_ARROW))
+
+    with patch(
+        "salesforce_datacloud_connector.api.client.QueryResponse.from_arrow_array", side_effect=ValueError("bad")
+    ):
+        with pytest.raises(OperationalError) as exc_info:
+            chunk.decode()
+
+    assert str(exc_info.value) == (
+        f"Query response is not a valid Arrow stream (HTTP 200): <binary body, {len(_GOOD_ARROW)} bytes>"
+    )
+
+
 @responses.activate
 def test_malformed_html_body_is_reported_as_stripped_text():
     responses.add(responses.GET, _ROWS_URL, body=_HTML_BODY, status=200)
