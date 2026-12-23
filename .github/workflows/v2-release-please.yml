@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: googleapis/release-please-action@v5
+        id: release
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
@@ -26,3 +27,45 @@ jobs:
           # trigger other workflows, so publish v2 manually with
           # v2-publish.yml's workflow_dispatch.
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      # release-please bumps pyproject.toml but cannot reliably edit uv.lock,
+      # and CI installs with `uv sync --locked`, so the release PR's checks
+      # fail on a stale lock. Regenerate it and add it to the release PR branch.
+      # The commit goes through the GraphQL API so GitHub signs it, as the repo
+      # ruleset requires. Like release-please's own commits it does not start
+      # the PR checks; re-run them from the PR.
+      - name: Check out the release PR branch
+        if: ${{ steps.release.outputs.prs_created == 'true' }}
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
+
+      - name: Install uv
+        if: ${{ steps.release.outputs.prs_created == 'true' }}
+        uses: astral-sh/setup-uv@v7
+
+      - name: Refresh uv.lock on the release PR
+        if: ${{ steps.release.outputs.prs_created == 'true' }}
+        working-directory: salesforce_datacloud_connector
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
+        run: |
+          uv lock
+          if git diff --quiet -- uv.lock; then
+            echo "uv.lock is already up to date"
+            exit 0
+          fi
+          base64 -w0 uv.lock > "$RUNNER_TEMP/uv.lock.b64"
+          jq -n \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg branch "$BRANCH" \
+            --arg oid "$(git rev-parse HEAD)" \
+            --rawfile contents "$RUNNER_TEMP/uv.lock.b64" \
+            '{query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { url } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+                message: {headline: "chore: refresh uv.lock for the release"},
+                expectedHeadOid: $oid,
+                fileChanges: {additions: [{path: "salesforce_datacloud_connector/uv.lock", contents: $contents}]}
+              }}}' | gh api graphql --input -
