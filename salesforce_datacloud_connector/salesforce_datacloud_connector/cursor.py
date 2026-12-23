@@ -210,6 +210,8 @@ class Cursor:
             InterfaceError: If cursor is closed
             InternalError: If the connection's transaction already failed
                 (SQLSTATE 25P02); call Connection.rollback()
+            OperationalError: In a transaction, if the statement's final status
+                has no session token (it may have run outside the transaction)
         """
         self._check_closed()
 
@@ -250,9 +252,15 @@ class Cursor:
     ) -> "Cursor":
         if self.connection is None:
             return self._run_statement(operation, parameters, settings, {})[0]
-        return self.connection._run_in_transaction(
-            lambda extra: self._run_statement(operation, parameters, settings, extra)
-        )
+        try:
+            return self.connection._run_in_transaction(
+                lambda extra: self._run_statement(operation, parameters, settings, extra)
+            )
+        except BaseException:
+            # The connection can reject a statement after its result arrived (a
+            # status without a session token); a failed execute() exposes no result.
+            self._reset_result()
+            raise
 
     def _run_statement(
         self,

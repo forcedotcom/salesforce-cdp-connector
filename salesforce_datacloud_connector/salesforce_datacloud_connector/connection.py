@@ -116,6 +116,9 @@ class Connection:
         # True for the whole of a transaction() block, including before its first
         # statement opens the server transaction (when _txn is still None).
         self._in_transaction_block = False
+        # The session token the last COMMIT or ROLLBACK returned, sent with the next
+        # BEGIN so the server session is reused. Guarded by _statement_lock.
+        self._session_token: Optional[str] = None
 
     def _check_closed(self):
         """Raise InterfaceError if connection is closed."""
@@ -144,7 +147,8 @@ class Connection:
         Set it to False to group statements: the first statement after that, or
         after commit()/rollback(), opens a transaction on the server. Every
         cursor of this connection then runs in it until commit() or rollback().
-        close() rolls it back.
+        close() rolls it back. A new transaction reuses the server session the
+        previous one left open, or starts a new session if that one is gone.
 
         Statements in a transaction run one at a time, even across threads.
         Data Cloud connections stay read-only, so a transaction groups reads
@@ -182,6 +186,12 @@ class Connection:
         is replaced from each successful final status. Any exception marks the
         transaction failed but keeps its token, because the driver cannot tell
         whether the server aborted the block, and ROLLBACK still needs it.
+
+        Raises:
+            OperationalError: If a statement succeeded but its final status has
+                no session token. A query service that ignores the session-token
+                header answers like that, so the statement may have run outside
+                the transaction; the transaction is marked failed.
         """
         if self._autocommit:
             return statement({})[0]
@@ -192,12 +202,14 @@ class Connection:
             except BaseException:
                 txn.failed = True
                 raise
+            if status.session_token is None:
+                txn.failed = True
+                raise OperationalError(
+                    "The statement's status carried no session token, so it may have run outside the "
+                    "transaction; the transaction is marked failed, call rollback()"
+                )
             with self._txn_lock:
-                if status.session_token is not None:
-                    txn.token = status.session_token
-                elif self._txn is txn:
-                    # A successful status without a token: the server ended the block.
-                    self._txn = None
+                txn.token = status.session_token
             return result
 
     def _open_transaction(self) -> _Transaction:
@@ -205,13 +217,28 @@ class Connection:
         with self._txn_lock:
             self._check_closed()
             if self._txn is None:
-                self._txn = _Transaction(self._client.begin_transaction())
+                self._txn = _Transaction(self._begin())
             elif self._txn.failed:
                 raise InternalError(
                     "Current transaction is aborted; call rollback() before running more statements",
                     sqlstate="25P02",
                 )
             return self._txn
+
+    def _begin(self) -> str:
+        """Run BEGIN in the session the last COMMIT or ROLLBACK left, if any; return the token.
+
+        Called under both locks. The kept token is used once: if that BEGIN
+        fails, for example because the session expired, a BEGIN without a token
+        starts a new session.
+        """
+        token, self._session_token = self._session_token, None
+        if token is not None:
+            try:
+                return self._client.begin_transaction(token)
+            except Error:
+                pass
+        return self._client.begin_transaction()
 
     def _take_transaction(self) -> Optional[_Transaction]:
         """Detach the open transaction, so the next statement starts a new one."""
@@ -220,9 +247,13 @@ class Connection:
         return txn
 
     def _rollback_quietly(self, session_token: str) -> None:
-        """Best-effort rollback for cleanup paths that already have an outcome to report."""
+        """Best-effort rollback for cleanup paths that already have an outcome to report.
+
+        Called under _statement_lock. Keeps the token the ROLLBACK returns for the
+        next BEGIN; after a failed ROLLBACK the next BEGIN starts a new session.
+        """
         try:
-            self._client.rollback_transaction(session_token)
+            self._session_token = self._client.rollback_transaction(session_token)
         except Error:
             pass
 
@@ -251,6 +282,7 @@ class Connection:
                 txn = self._take_transaction()
                 if txn is not None:
                     self._rollback_quietly(txn.token)
+                self._session_token = None
             finally:
                 self._statement_lock.release()
         http = self._client._http
@@ -290,7 +322,8 @@ class Connection:
                 self._rollback_quietly(txn.token)
                 raise OperationalError("Transaction was rolled back because a statement in it failed", sqlstate="40000")
             try:
-                self._client.commit_transaction(txn.token)
+                # No token back (or 08007, outcome unknown): the next BEGIN starts a new session.
+                self._session_token = self._client.commit_transaction(txn.token)
             except Error as error:
                 if error.sqlstate != "08007":
                     # The commit was refused, which can leave a failed block that
@@ -326,7 +359,7 @@ class Connection:
         with self._statement_lock:  # wait for a statement still running on another thread
             txn = self._take_transaction()
             if txn is not None:
-                self._client.rollback_transaction(txn.token)
+                self._session_token = self._client.rollback_transaction(txn.token)
 
     @contextlib.contextmanager
     def transaction(self) -> Iterator["Connection"]:

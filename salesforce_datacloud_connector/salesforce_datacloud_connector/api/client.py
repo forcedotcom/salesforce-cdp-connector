@@ -30,10 +30,10 @@ from .sql_params import pick_name, rewrite_named_parameters
 
 _JSON_MEDIA_TYPE = "application/json"
 _ARROW_MEDIA_TYPE = "application/vnd.apache.arrow.stream"
-# Transactions: the query setting that opts a request in, and the header that
-# routes a request to the node holding its transaction.
+# Transactions: the query setting that opts a request in, and the request header
+# that carries the session token (query service routes the request by it).
 SESSION_SUPPORT_SETTING = "v3_session_support"
-SESSION_ROUTING_HEADER = "x-hyperdb-query-id"
+SESSION_TOKEN_HEADER = "x-hyperdb-session-token"
 
 
 # SQLSTATE for failures the server did not describe (the JDBC driver uses the same code).
@@ -97,20 +97,22 @@ class DataCloudQueryClient:
     The query-creating POST is never retried: each attempt would start a new
     query on the server.
 
-    Transactions follow the server's session-token contract, all over
+    Transactions follow the query service's session-token contract, all over
     ``POST /api/v3/query``:
 
     * every request in a transaction sets the query setting ``v3_session_support=true``;
-    * ``BEGIN`` opens a transaction, and its final status carries ``sessionToken``;
-    * later statements send that token as ``sessionToken`` in the body and as the
-      ``x-hyperdb-query-id`` routing header of that request only;
-    * each successful final status carries the token for the next statement, and none
-      once the block has ended (``COMMIT`` or ``ROLLBACK``).
+    * a ``BEGIN`` sent without a token starts a new session, and its final status
+      carries ``sessionToken``;
+    * later statements, ``COMMIT`` and ``ROLLBACK`` included, send the latest token
+      in the ``x-hyperdb-session-token`` header of that request only. The token is
+      never put in the request body, which the server rejects;
+    * each successful final status carries the token for the next request. The
+      session outlives the transaction, so the token a ``COMMIT`` or ``ROLLBACK``
+      returns can be sent with the next ``BEGIN`` to keep using the session.
 
-    The HTTP field name and the routing header value are assumed until the HTTP
-    API documents them, and the server needs its transaction support enabled.
-    Connection drives this through begin_transaction(), execute_query(...,
-    session_token=...), commit_transaction() and rollback_transaction().
+    The server needs its transaction support enabled. Connection drives this
+    through begin_transaction(), execute_query(..., session_token=...),
+    commit_transaction() and rollback_transaction().
     """
 
     # Retry configuration
@@ -219,7 +221,7 @@ class DataCloudQueryClient:
                 the client's Arrow media type explicitly for the data-bearing
                 endpoints (execute_query, fetch_results).
             extra_headers: Headers for this request only, applied over the
-                client's headers (e.g. the transaction routing header).
+                client's headers (e.g. the transaction session-token header).
 
         Returns:
             Response object
@@ -412,7 +414,7 @@ class DataCloudQueryClient:
             raise _malformed_response(response, "Query status is not a JSON object", include_body=False)
         try:
             return QueryStatus.from_dict(data)
-        except (AttributeError, TypeError) as e:
+        except (AttributeError, TypeError, ValueError) as e:
             raise _malformed_response(response, "Query status has unexpected field types", include_body=False) from e
 
     @staticmethod
@@ -529,9 +531,9 @@ class DataCloudQueryClient:
             settings: Per-call query settings (e.g. {"time_zone": "UTC"}), merged
                 over the connection-level defaults; per-call wins on collision.
                 A value of None drops that setting for this call.
-            session_token: Run the statement in the transaction this token
-                identifies (see the class docstring). The final status carries
-                the token to use next, or none once the block ended.
+            session_token: Run the statement in the session this token
+                identifies, sent in the session-token header (see the class
+                docstring). The final status carries the token to use next.
 
         Returns:
             QueryResponse with initial results and status
@@ -573,10 +575,9 @@ class DataCloudQueryClient:
 
         extra_headers = None
         if session_token is not None:
-            # Only this request carries the token; polling, fetch and cancel use
-            # the query id.
-            request_body["sessionToken"] = session_token
-            extra_headers = {SESSION_ROUTING_HEADER: session_token}
+            # Only this request carries the token, and only in the header; polling,
+            # fetch and cancel use the query id.
+            extra_headers = {SESSION_TOKEN_HEADER: session_token}
 
         response = self._make_request(
             "POST", self._base_url, json_data=request_body, accept=_ARROW_MEDIA_TYPE, extra_headers=extra_headers
@@ -739,22 +740,26 @@ class DataCloudQueryClient:
             # Long-polling with waitTimeMs means we don't need additional sleep
             # The server will wait up to waitTimeMs before responding
 
-    def begin_transaction(self) -> str:
-        """Run BEGIN with session support on and return the session token it opens.
+    def begin_transaction(self, session_token: Optional[str] = None) -> str:
+        """Run BEGIN with session support on and return the session token of its transaction.
+
+        Args:
+            session_token: Begin in the session this token identifies (the token
+                the previous COMMIT or ROLLBACK returned). None starts a new session.
 
         Raises:
             OperationalError: If the final status has no session token, e.g.
                 because the server does not have transaction support enabled
         """
-        status = self._run_transaction_control("BEGIN", session_support=True)
+        status = self._run_transaction_control("BEGIN", session_token=session_token, session_support=True)
         if status.session_token is None:
             raise OperationalError(
                 "BEGIN returned no session token; the server may not have transaction support enabled"
             )
         return status.session_token
 
-    def commit_transaction(self, session_token: str) -> None:
-        """Run COMMIT in the transaction.
+    def commit_transaction(self, session_token: str) -> Optional[str]:
+        """Run COMMIT in the transaction; return the session token its final status carries, if any.
 
         Not retried: a second COMMIT could not tell whether the first one landed.
         When no response arrives, it has no status, or the status poll gives
@@ -763,7 +768,7 @@ class DataCloudQueryClient:
         from a commit the server refused.
         """
         try:
-            self._run_transaction_control("COMMIT", session_token=session_token)
+            return self._run_transaction_control("COMMIT", session_token=session_token).session_token
         except OperationalError as error:
             if error.http_status is None:
                 raise OperationalError(
@@ -771,9 +776,9 @@ class DataCloudQueryClient:
                 ) from error
             raise
 
-    def rollback_transaction(self, session_token: str) -> None:
-        """Run ROLLBACK in the transaction."""
-        self._run_transaction_control("ROLLBACK", session_token=session_token)
+    def rollback_transaction(self, session_token: str) -> Optional[str]:
+        """Run ROLLBACK in the transaction; return the session token its final status carries, if any."""
+        return self._run_transaction_control("ROLLBACK", session_token=session_token).session_token
 
     def _run_transaction_control(
         self, sql: str, *, session_token: Optional[str] = None, session_support: bool = False

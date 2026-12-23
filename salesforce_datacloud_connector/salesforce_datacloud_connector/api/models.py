@@ -4,6 +4,7 @@ Data models for Salesforce Data Cloud Query API responses.
 These models represent the structure of API responses from the Query API endpoints.
 """
 
+import re
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, List, Optional, Tuple
@@ -11,6 +12,10 @@ from typing import Any, List, Optional, Tuple
 import nanoarrow as na
 
 from ..exceptions import DataError, NotSupportedError
+
+# A session token travels in a request header: printable ASCII without spaces,
+# the same characters the query service accepts in x-hyperdb-session-token.
+_SESSION_TOKEN = re.compile(r"[\x21-\x7e]+")
 
 
 @dataclass
@@ -25,9 +30,10 @@ class QueryStatus:
         row_count: Total number of rows in the result set
         chunk_count: Number of chunks the results are divided into
         expiration_time: When the query results expire (if applicable)
-        session_token: Transaction session token, sent when the request opted in
-            with v3_session_support. Present while the statement's transaction
-            block is open, absent once it has ended.
+        session_token: Session token, returned when the request opted in with
+            v3_session_support. The next request in the session sends it in the
+            x-hyperdb-session-token header. It is still returned after COMMIT
+            or ROLLBACK, because the session outlives the transaction.
     """
 
     query_id: str
@@ -60,6 +66,8 @@ class QueryStatus:
         session_token = data.get("sessionToken")
         if session_token is not None and not isinstance(session_token, str):
             raise TypeError("sessionToken must be a string")
+        if session_token and not _SESSION_TOKEN.fullmatch(session_token):
+            raise ValueError("sessionToken must be printable ASCII without spaces")
 
         return cls(
             query_id=data.get("queryId", ""),

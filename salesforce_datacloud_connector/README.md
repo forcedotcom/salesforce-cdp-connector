@@ -410,8 +410,14 @@ with conn.transaction():
   `40001` for a conflict; rerun the whole transaction. A commit whose answer
   never arrived raises SQLSTATE `08007` (outcome unknown) and is not retried.
 - `close()` rolls back an open transaction.
-- The server needs its transaction support enabled. Without it, the first
-  statement fails with `OperationalError` ("BEGIN returned no session token").
+- Transactions run in a server session. After `commit()` or `rollback()`, the
+  next transaction reuses that session, or starts a new one if it is gone.
+- The server needs its transaction support enabled, and every query service
+  instance must read the `x-hyperdb-session-token` request header. Without
+  transaction support, the first statement fails with `OperationalError`
+  ("BEGIN returned no session token"). A statement whose answer has no session
+  token may have run outside the transaction: it raises `OperationalError` and
+  the transaction must be rolled back.
 
 ### Cursor array size
 
