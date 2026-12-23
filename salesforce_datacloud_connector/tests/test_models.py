@@ -1,12 +1,19 @@
 """Tests for API models."""
 
 import datetime
+import io
 from decimal import Decimal
 
+import nanoarrow as na
 import pyarrow as pa
 import pytest
 
-from salesforce_datacloud_connector.api.models import QueryStatus, ColumnMetadata, QueryResponse
+from salesforce_datacloud_connector.api.models import (
+    ColumnMetadata,
+    QueryResponse,
+    QueryStatus,
+    _decode_signed_decimal_column,
+)
 from salesforce_datacloud_connector.exceptions import DataError, Error, NotSupportedError
 
 from ._arrow_fixtures import build_arrow_ipc_bytes, build_arrow_ipc_bytes_multi_batch, nanoarrow_field_for
@@ -199,7 +206,7 @@ def test_query_response_from_arrow_bytes_list_column():
     response = QueryResponse.from_arrow_bytes(raw)
 
     assert response.metadata[0].type == "array"
-    assert response.data == [[[1, 2]], [None], [[]], [[3, None]]]
+    assert response.data == [([1, 2],), (None,), ([],), ([3, None],)]
 
 
 def test_column_metadata_from_arrow_field_float_and_double():
@@ -234,7 +241,7 @@ def test_query_response_from_arrow_bytes_basic_round_trip():
     assert response.metadata[0].type == "varchar"
     assert response.metadata[1].name == "age"
     assert response.metadata[1].type == "numeric"
-    assert response.data == [["Alice", Decimal("30")], ["Bob", Decimal("25")]]
+    assert response.data == [("Alice", Decimal("30")), ("Bob", Decimal("25"))]
     assert response.returned_rows == 2
     assert response.status is None
 
@@ -270,7 +277,7 @@ def test_query_response_from_arrow_bytes_nulls_become_none():
 
     response = QueryResponse.from_arrow_bytes(raw)
 
-    assert response.data == [[None, None]]
+    assert response.data == [(None, None)]
 
 
 def test_query_response_from_arrow_bytes_empty_result_keeps_schema():
@@ -305,11 +312,11 @@ def test_query_response_from_arrow_bytes_concatenates_multiple_record_batches():
 
     assert response.returned_rows == 5
     assert response.data == [
-        ["Alice", 30],
-        ["Bob", 25],
-        ["Carol", 40],
-        ["Dave", 50],
-        ["Eve", 60],
+        ("Alice", 30),
+        ("Bob", 25),
+        ("Carol", 40),
+        ("Dave", 50),
+        ("Eve", 60),
     ]
 
 
@@ -356,7 +363,7 @@ def test_query_response_from_arrow_bytes_wide_decimals_are_exact(arrow_type, val
     """Values wider than the default 28-digit decimal context must not be rounded."""
     raw = build_arrow_ipc_bytes([pa.field("d", arrow_type)], [(value,)])
 
-    assert QueryResponse.from_arrow_bytes(raw).data == [[value]]
+    assert QueryResponse.from_arrow_bytes(raw).data == [(value,)]
 
 
 @pytest.mark.parametrize("arrow_type", [pa.decimal128(10, 2), pa.decimal128(38, 0), pa.decimal256(40, 2)])
@@ -386,11 +393,65 @@ def test_query_response_from_arrow_bytes_negative_decimals_across_batches_and_co
     response = QueryResponse.from_arrow_bytes(raw)
 
     assert response.data == [
-        [1, Decimal("-1.500"), "a"],
-        [2, Decimal("2.250"), "b"],
-        [3, None, "c"],
-        [4, Decimal("-0.001"), "d"],
+        (1, Decimal("-1.500"), "a"),
+        (2, Decimal("2.250"), "b"),
+        (3, None, "c"),
+        (4, Decimal("-0.001"), "d"),
     ]
+
+
+def test_query_response_from_arrow_bytes_decimal_nulls_come_from_each_batch():
+    """Each record batch has its own validity bitmap: one with NULLs, one with
+    none (so no bitmap at all), one of only NULLs, and an empty one."""
+    fields = [pa.field("d", pa.decimal128(10, 2), nullable=True)]
+    batches = [
+        [(Decimal("-1.25"),), (None,), (Decimal("3.00"),)],
+        [(Decimal("4.50"),), (Decimal("-0.01"),)],
+        [(None,), (None,)],
+        [],
+        [(None,), (Decimal("-99999999.99"),)],
+    ]
+    raw = build_arrow_ipc_bytes_multi_batch(fields, batches)
+
+    response = QueryResponse.from_arrow_bytes(raw)
+
+    assert [row[0] for row in response.data] == [value for batch in batches for (value,) in batch]
+
+
+@pytest.mark.parametrize("arrow_type, byte_width", [(pa.decimal128(10, 2), 16), (pa.decimal256(40, 2), 32)])
+def test_decode_signed_decimal_column_starts_at_the_chunk_offset(arrow_type, byte_width):
+    """A chunk can start part-way into its buffers (a sliced array); values and
+    NULLs must both be read from that offset."""
+    values = [Decimal("1.00"), None, Decimal("-2.50"), Decimal("3.25"), None, Decimal("-0.01")]
+    column = na.Array(pa.array(values, arrow_type).slice(1, 4))
+    assert [view.offset for view in column.iter_chunk_views()] == [1]
+
+    assert _decode_signed_decimal_column(column, 2, byte_width) == values[1:5]
+
+
+def test_query_response_from_arrow_bytes_rows_are_tuples():
+    """Arrow decoding yields each row as a tuple of final Python values, which
+    the cursor hands out as they are."""
+    raw = build_arrow_ipc_bytes([pa.field("n", pa.int64()), pa.field("s", pa.string())], [(1, "a")])
+
+    response = QueryResponse.from_arrow_bytes(raw)
+
+    assert response.data == [(1, "a")]
+    assert type(response.data[0]) is tuple
+
+
+def test_query_response_from_arrow_bytes_zero_columns_keeps_row_count():
+    """A result with rows but no columns (SELECT FROM t) yields one empty tuple per row."""
+    batch = pa.RecordBatch.from_struct_array(pa.array([{}] * 3, type=pa.struct([])))
+    sink = io.BytesIO()
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
+
+    response = QueryResponse.from_arrow_bytes(sink.getvalue())
+
+    assert response.data == [(), (), ()]
+    assert response.returned_rows == 3
+    assert response.metadata == []
 
 
 def _ipc_bytes_with_raw_values(arrow_type, storage_type, value):

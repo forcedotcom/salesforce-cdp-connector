@@ -7,10 +7,11 @@ from unittest.mock import Mock
 
 import threading
 
+import pyarrow as pa
 import pytest
 
 from salesforce_datacloud_connector.api.client import DataCloudQueryClient
-from salesforce_datacloud_connector.api.models import ColumnMetadata, QueryResponse, QueryStatus
+from salesforce_datacloud_connector.api.models import ColumnMetadata, QueryResponse, QueryStatus, ResultChunk
 from salesforce_datacloud_connector.cursor import Cursor
 from salesforce_datacloud_connector.exceptions import (
     DataError,
@@ -21,10 +22,25 @@ from salesforce_datacloud_connector.exceptions import (
     ProgrammingError,
 )
 
+from ._arrow_fixtures import build_arrow_ipc_bytes
+
 
 def create_mock_client():
-    """Create a mock API client for testing."""
-    return Mock(spec=DataCloudQueryClient)
+    """
+    Create a mock API client for testing.
+
+    The cursor fetches pages with fetch_result_chunk(); the mock serves each
+    one from fetch_results, so tests set up and inspect fetch_results.
+    """
+    client = Mock(spec=DataCloudQueryClient)
+
+    def fetch_result_chunk(query_id, offset=0, row_limit=1000000):
+        return ResultChunk.of(
+            client.fetch_results(query_id=query_id, offset=offset, row_limit=row_limit, omit_schema=True)
+        )
+
+    client.fetch_result_chunk.side_effect = fetch_result_chunk
+    return client
 
 
 def test_cursor_description_before_execute():
@@ -49,7 +65,7 @@ def test_rowcount_after_sync_execute():
     cursor = Cursor(client)
 
     client.execute_query.return_value = QueryResponse(
-        data=[["Alice", 30], ["Bob", 25]],
+        data=[("Alice", 30), ("Bob", 25)],
         metadata=[
             ColumnMetadata(name="name", type="Varchar"),
             ColumnMetadata(name="age", type="Numeric", scale=0),
@@ -94,7 +110,7 @@ def test_rowcount_after_async_execute():
         chunk_count=1,
     )
     client.fetch_results.return_value = QueryResponse(
-        data=[["Alice"], ["Bob"]],
+        data=[("Alice",), ("Bob",)],
         metadata=[],
         returned_rows=2,
     )
@@ -133,7 +149,7 @@ def test_rowcount_matches_total_across_pagination():
     cursor = Cursor(client)
 
     client.execute_query.return_value = QueryResponse(
-        data=[["Row1"], ["Row2"]],
+        data=[("Row1",), ("Row2",)],
         metadata=[ColumnMetadata(name="data", type="Varchar")],
         returned_rows=2,
         status=QueryStatus(
@@ -145,7 +161,7 @@ def test_rowcount_matches_total_across_pagination():
         ),
     )
     client.fetch_results.return_value = QueryResponse(
-        data=[["Row3"], ["Row4"]],
+        data=[("Row3",), ("Row4",)],
         metadata=[],
         returned_rows=2,
     )
@@ -163,7 +179,7 @@ def test_rowcount_reset_after_failed_reexecute_dml_guard():
     cursor = Cursor(client)
 
     client.execute_query.return_value = QueryResponse(
-        data=[["Alice"], ["Bob"]],
+        data=[("Alice",), ("Bob",)],
         metadata=[ColumnMetadata(name="name", type="Varchar")],
         returned_rows=2,
         status=QueryStatus(
@@ -190,7 +206,7 @@ def test_rowcount_reset_after_failed_reexecute_server_error():
     cursor = Cursor(client)
 
     client.execute_query.return_value = QueryResponse(
-        data=[["Alice"]],
+        data=[("Alice",)],
         metadata=[ColumnMetadata(name="name", type="Varchar")],
         returned_rows=1,
         status=QueryStatus(
@@ -215,7 +231,7 @@ def test_rowcount_reset_after_failed_reexecute_server_error():
 def _paged_response():
     """First page of a 10-row result: 3 rows buffered, 7 still on the server."""
     return QueryResponse(
-        data=[[1], [2], [3]],
+        data=[(1,), (2,), (3,)],
         metadata=[ColumnMetadata(name="a", type="Numeric", scale=0)],
         returned_rows=3,
         status=QueryStatus(
@@ -276,7 +292,7 @@ def test_execute_sync_query():
 
     # Mock response
     client.execute_query.return_value = QueryResponse(
-        data=[["Alice", 30], ["Bob", 25]],
+        data=[("Alice", 30), ("Bob", 25)],
         metadata=[
             ColumnMetadata(name="name", type="Varchar", nullable=True),
             ColumnMetadata(name="age", type="Numeric", nullable=False, scale=0),
@@ -329,7 +345,7 @@ def test_execute_async_query():
 
     # Mock first chunk fetch
     client.fetch_results.return_value = QueryResponse(
-        data=[["Alice"], ["Bob"]],
+        data=[("Alice",), ("Bob",)],
         metadata=[],
         returned_rows=2,
     )
@@ -369,7 +385,7 @@ def test_async_execute_recovers_metadata_from_first_fetch_results():
         chunk_count=1,
     )
     client.fetch_results.return_value = QueryResponse(
-        data=[["Alice", "30"]],
+        data=[("Alice", Decimal("30"))],
         metadata=[
             ColumnMetadata(name="name", type="varchar"),
             ColumnMetadata(name="age", type="numeric", scale=0),
@@ -453,7 +469,7 @@ def test_execute_non_string_sql_clears_previous_result():
     client = create_mock_client()
     cursor = Cursor(client)
     client.execute_query.return_value = QueryResponse(
-        data=[["Alice"]],
+        data=[("Alice",)],
         metadata=[ColumnMetadata(name="name", type="Varchar")],
         returned_rows=1,
         status=QueryStatus(
@@ -523,7 +539,7 @@ def test_execute_allows_select_with_dml_keyword_in_comment(query):
     """A DML keyword inside a leading comment does not block a SELECT."""
     client = create_mock_client()
     client.execute_query.return_value = QueryResponse(
-        data=[[1]],
+        data=[(1,)],
         metadata=[ColumnMetadata(name="a", type="Integer")],
         returned_rows=1,
         status=QueryStatus(
@@ -542,7 +558,7 @@ def test_fetchone():
     cursor = Cursor(client)
 
     client.execute_query.return_value = QueryResponse(
-        data=[["Alice", 30], ["Bob", 25]],
+        data=[("Alice", 30), ("Bob", 25)],
         metadata=[
             ColumnMetadata(name="name", type="Varchar"),
             ColumnMetadata(name="age", type="Numeric", scale=0),
@@ -575,7 +591,7 @@ def test_fetchmany():
     cursor = Cursor(client)
 
     client.execute_query.return_value = QueryResponse(
-        data=[["Alice"], ["Bob"], ["Charlie"], ["David"]],
+        data=[("Alice",), ("Bob",), ("Charlie",), ("David",)],
         metadata=[ColumnMetadata(name="name", type="Varchar")],
         returned_rows=4,
         status=QueryStatus(
@@ -606,7 +622,7 @@ def test_fetchall():
     cursor = Cursor(client)
 
     client.execute_query.return_value = QueryResponse(
-        data=[["Alice"], ["Bob"], ["Charlie"]],
+        data=[("Alice",), ("Bob",), ("Charlie",)],
         metadata=[ColumnMetadata(name="name", type="Varchar")],
         returned_rows=3,
         status=QueryStatus(
@@ -634,7 +650,7 @@ def test_fetchall_with_pagination():
 
     # Initial response with first chunk
     client.execute_query.return_value = QueryResponse(
-        data=[["Row1"], ["Row2"]],
+        data=[("Row1",), ("Row2",)],
         metadata=[ColumnMetadata(name="data", type="Varchar")],
         returned_rows=2,
         status=QueryStatus(
@@ -648,7 +664,7 @@ def test_fetchall_with_pagination():
 
     # Second chunk
     client.fetch_results.return_value = QueryResponse(
-        data=[["Row3"], ["Row4"]],
+        data=[("Row3",), ("Row4",)],
         metadata=[],
         returned_rows=2,
     )
@@ -667,7 +683,7 @@ def test_cursor_iteration():
     cursor = Cursor(client)
 
     client.execute_query.return_value = QueryResponse(
-        data=[["Alice"], ["Bob"]],
+        data=[("Alice",), ("Bob",)],
         metadata=[ColumnMetadata(name="name", type="Varchar")],
         returned_rows=2,
         status=QueryStatus(
@@ -685,6 +701,110 @@ def test_cursor_iteration():
     assert len(rows) == 2
     assert rows[0] == ("Alice",)
     assert rows[1] == ("Bob",)
+
+
+ARROW_PAGES = [
+    [(1, "a"), (2, "b"), (3, "c")],
+    [(4, "d"), (5, None)],
+    [(6, "f")],
+]
+ARROW_ROWS = [row for page in ARROW_PAGES for row in page]
+
+
+def _cursor_over_arrow_pages(pages=ARROW_PAGES):
+    """A cursor whose query returns the given pages decoded from Arrow, as the
+    client does: the first page from execute(), the rest from fetch_results()."""
+    fields = [pa.field("n", pa.int64()), pa.field("s", pa.string())]
+    total = sum(len(page) for page in pages)
+    status = QueryStatus(
+        query_id="q1", completion_status="ResultsProduced", progress=1.0, row_count=total, chunk_count=len(pages)
+    )
+    responses, offset = {}, 0
+    for page in pages:
+        responses[offset] = QueryResponse.from_arrow_bytes(
+            build_arrow_ipc_bytes(fields, page), status=status if offset == 0 else None
+        )
+        offset += len(page)
+
+    client = create_mock_client()
+    client.execute_query.return_value = responses[0]
+    client.fetch_results.side_effect = lambda query_id, offset, **kwargs: responses[offset]
+    cursor = Cursor(client)
+    cursor.execute("SELECT n, s FROM t")
+    return cursor
+
+
+def _drain_with_fetchmany(cursor, size):
+    rows = []
+    while True:
+        batch = cursor.fetchmany(size)
+        if not batch:
+            return rows
+        assert len(batch) <= size
+        rows.extend(batch)
+
+
+def _drain_with_fetchone(cursor):
+    rows = []
+    while True:
+        row = cursor.fetchone()
+        if row is None:
+            return rows
+        rows.append(row)
+
+
+@pytest.mark.parametrize(
+    "drain",
+    [
+        lambda cursor: cursor.fetchall(),
+        lambda cursor: list(cursor),
+        _drain_with_fetchone,
+        lambda cursor: _drain_with_fetchmany(cursor, 1),
+        lambda cursor: _drain_with_fetchmany(cursor, 2),
+        lambda cursor: _drain_with_fetchmany(cursor, 4),
+        lambda cursor: _drain_with_fetchmany(cursor, 100),
+        lambda cursor: [cursor.fetchone(), *cursor.fetchmany(3), next(cursor), *cursor],
+    ],
+    ids=["fetchall", "iter", "fetchone", "fetchmany1", "fetchmany2", "fetchmany4", "fetchmany100", "mixed"],
+)
+def test_arrow_rows_are_the_same_through_every_fetch_method(drain):
+    """Every fetch method returns the same tuples, across page boundaries."""
+    cursor = _cursor_over_arrow_pages()
+
+    rows = drain(cursor)
+
+    assert rows == ARROW_ROWS
+    assert all(type(row) is tuple for row in rows)
+    assert cursor.fetchone() is None
+    assert cursor.fetchmany(5) == []
+    assert cursor.fetchall() == []
+
+
+def test_iterating_a_closed_cursor_raises():
+    """The fast iteration path still refuses a closed cursor."""
+    cursor = _cursor_over_arrow_pages()
+    assert next(cursor) == (1, "a")
+
+    cursor.close()
+
+    with pytest.raises(InterfaceError):
+        next(cursor)
+
+
+def test_iteration_after_reexecute_returns_only_the_new_result():
+    """Rows left over from the previous result are not handed out after execute()."""
+    cursor = _cursor_over_arrow_pages()
+    assert next(cursor) == (1, "a")
+
+    cursor._client.execute_query.return_value = QueryResponse.from_arrow_bytes(
+        build_arrow_ipc_bytes([pa.field("n", pa.int64())], [(10,), (11,)]),
+        status=QueryStatus(
+            query_id="q2", completion_status="ResultsProduced", progress=1.0, row_count=2, chunk_count=1
+        ),
+    )
+    cursor.execute("SELECT n FROM u")
+
+    assert list(cursor) == [(10,), (11,)]
 
 
 def test_callproc_raises_not_supported():
@@ -726,7 +846,7 @@ def test_close_cursor():
     cursor = Cursor(client)
 
     client.execute_query.return_value = QueryResponse(
-        data=[["Alice"]],
+        data=[("Alice",)],
         metadata=[ColumnMetadata(name="name", type="Varchar")],
         returned_rows=1,
         status=QueryStatus(
@@ -915,7 +1035,7 @@ def test_context_manager():
     client = create_mock_client()
 
     client.execute_query.return_value = QueryResponse(
-        data=[["Alice"]],
+        data=[("Alice",)],
         metadata=[ColumnMetadata(name="name", type="Varchar")],
         returned_rows=1,
         status=QueryStatus(
@@ -1020,7 +1140,7 @@ def test_get_query_status_after_sync_execute():
         chunk_count=1,
     )
     client.execute_query.return_value = QueryResponse(
-        data=[["Alice"], ["Bob"]],
+        data=[("Alice",), ("Bob",)],
         metadata=[ColumnMetadata(name="name", type="Varchar")],
         returned_rows=2,
         status=status,
@@ -1060,7 +1180,7 @@ def test_get_query_status_after_async_poll():
     )
     client.poll_until_complete.return_value = final
     client.fetch_results.return_value = QueryResponse(
-        data=[["Alice"], ["Bob"]],
+        data=[("Alice",), ("Bob",)],
         metadata=[],
         returned_rows=2,
     )
@@ -1095,36 +1215,6 @@ def test_get_query_status_after_close_raises():
         cursor.get_query_status()
 
 
-@pytest.mark.parametrize(
-    "column_type, value",
-    [
-        ("date", "99999-01-01"),
-        ("date", "2026-13-45"),
-        ("timestamp", "not a timestamp"),
-        ("timestamptz", "9999999999-01-01T00:00:00Z"),
-        ("integer", "twelve"),
-        ("double", "x"),
-    ],
-)
-def test_fetch_with_undecodable_value_raises_data_error(column_type, value):
-    """A value that cannot be converted to its column type surfaces as DataError, not ValueError/OverflowError."""
-    client = create_mock_client()
-    cursor = Cursor(client)
-    client.execute_query.return_value = QueryResponse(
-        data=[[value]],
-        metadata=[ColumnMetadata(name="c", type=column_type)],
-        returned_rows=1,
-        status=QueryStatus(
-            query_id="q1", completion_status="ResultsProduced", progress=1.0, row_count=1, chunk_count=1
-        ),
-    )
-
-    cursor.execute("SELECT c FROM t")
-
-    with pytest.raises(DataError):
-        cursor.fetchall()
-
-
 def test_async_result_is_fetched_from_offset_zero_after_a_previous_result():
     """A cursor that already read rows must not carry its offset into an async result."""
     client = create_mock_client()
@@ -1135,7 +1225,7 @@ def test_async_result_is_fetched_from_offset_zero_after_a_previous_result():
         return QueryStatus(query_id="q", completion_status=state, progress=1.0, row_count=row_count, chunk_count=1)
 
     client.execute_query.return_value = QueryResponse(
-        data=[[1], [2]], metadata=meta, returned_rows=2, status=status(2, "ResultsProduced")
+        data=[(1,), (2,)], metadata=meta, returned_rows=2, status=status(2, "ResultsProduced")
     )
     cursor.execute("SELECT 1")
     assert cursor.fetchall() == [(1,), (2,)]
@@ -1145,7 +1235,7 @@ def test_async_result_is_fetched_from_offset_zero_after_a_previous_result():
     )
     client.poll_until_complete.return_value = status(5, "Finished")
     client.fetch_results.return_value = QueryResponse(
-        data=[[i] for i in range(5)], metadata=meta, returned_rows=5, status=status(5, "Finished")
+        data=[(i,) for i in range(5)], metadata=meta, returned_rows=5, status=status(5, "Finished")
     )
     cursor.execute("SELECT slow")
 
@@ -1164,10 +1254,264 @@ def test_execute_without_response_status_raises_operational_error():
 
     assert cursor.description is None
     client.execute_query.return_value = QueryResponse(
-        data=[[1]],
+        data=[(1,)],
         metadata=[ColumnMetadata(name="x", type="integer")],
         returned_rows=1,
         status=QueryStatus(query_id="q1", completion_status="FINISHED", progress=1.0, row_count=1, chunk_count=1),
     )
     cursor.execute("SELECT 1")
     assert cursor.rowcount == 1
+
+
+# Prefetching the next chunk
+
+
+def _client_over_pages(pages, query_id="q1", fetch=None):
+    """
+    A mock client whose query returns the given pages of one-column rows:
+    the first from execute(), the rest from fetch_results(). fetch, if
+    given, is called with each requested offset before the page is returned.
+    """
+    meta = [ColumnMetadata(name="a", type="Numeric", scale=0)]
+    status = QueryStatus(
+        query_id=query_id,
+        completion_status="ResultsProduced",
+        progress=1.0,
+        row_count=sum(len(page) for page in pages),
+        chunk_count=len(pages),
+    )
+    by_offset, offset = {}, 0
+    for page in pages:
+        by_offset[offset] = QueryResponse(
+            data=[(value,) for value in page], metadata=meta, returned_rows=len(page), status=status
+        )
+        offset += len(page)
+
+    client = create_mock_client()
+    client.execute_query.return_value = by_offset[0]
+
+    def fetch_results(query_id, offset, **kwargs):
+        if fetch is not None:
+            fetch(offset)
+        return by_offset[offset]
+
+    client.fetch_results.side_effect = fetch_results
+    return client
+
+
+PREFETCH_PAGES = [[1, 2], [3, 4], [5]]
+
+
+def _prefetching_cursor(client):
+    cursor = Cursor(client)
+    cursor.prefetch = True
+    return cursor
+
+
+def _requested_offsets(client):
+    return sorted(c.kwargs["offset"] for c in client.fetch_results.call_args_list)
+
+
+def test_next_page_is_requested_in_the_background_before_it_is_read():
+    requested = {offset: threading.Event() for offset in (2, 4)}
+    threads = []
+
+    def fetch(offset):
+        threads.append(threading.current_thread().name)
+        requested[offset].set()
+
+    client = _client_over_pages(PREFETCH_PAGES, fetch=fetch)
+    cursor = _prefetching_cursor(client)
+    cursor.execute("SELECT a FROM t")
+
+    # Page two is on its way while the caller hasn't asked for a row yet.
+    assert requested[2].wait(5)
+    assert cursor.fetchmany(2) == [(1,), (2,)]
+    assert cursor.fetchall() == [(3,), (4,), (5,)]
+    # Each page was requested once, all from the prefetch thread, and none past the end.
+    assert _requested_offsets(client) == [2, 4]
+    assert threads == ["datacloud-prefetch", "datacloud-prefetch"]
+
+
+def test_async_query_prefetches_the_page_after_its_first():
+    meta = [ColumnMetadata(name="a", type="Numeric", scale=0)]
+
+    def status(state):
+        return QueryStatus(query_id="q1", completion_status=state, progress=1.0, row_count=4, chunk_count=2)
+
+    pages = {0: [(1,), (2,)], 2: [(3,), (4,)]}
+    client = create_mock_client()
+    client.execute_query.return_value = QueryResponse(data=[], metadata=[], returned_rows=0, status=status("Running"))
+    client.poll_until_complete.return_value = status("Finished")
+    client.fetch_results.side_effect = lambda query_id, offset, **kwargs: QueryResponse(
+        data=pages[offset], metadata=meta, returned_rows=2, status=status("Finished")
+    )
+    cursor = _prefetching_cursor(client)
+    cursor.execute("SELECT slow")
+
+    assert cursor.fetchall() == [(1,), (2,), (3,), (4,)]
+    assert _requested_offsets(client) == [0, 2]
+
+
+def test_prefetch_is_off_by_default_so_each_page_is_fetched_when_needed_on_the_calling_thread():
+    threads = []
+    client = _client_over_pages(PREFETCH_PAGES, fetch=lambda offset: threads.append(threading.current_thread()))
+    cursor = Cursor(client)
+    assert cursor.prefetch is False
+    cursor.execute("SELECT a FROM t")
+
+    assert cursor.fetchmany(2) == [(1,), (2,)]
+    client.fetch_results.assert_not_called()
+    assert cursor.fetchall() == [(3,), (4,), (5,)]
+    assert _requested_offsets(client) == [2, 4]
+    assert threads == [threading.current_thread()] * 2
+
+
+def test_single_page_result_starts_no_prefetch():
+    client = _client_over_pages([[1, 2]])
+    cursor = _prefetching_cursor(client)
+    cursor.execute("SELECT a FROM t")
+
+    assert cursor._prefetch is None
+    assert cursor.fetchall() == [(1,), (2,)]
+    client.fetch_results.assert_not_called()
+
+
+def test_prefetch_error_is_raised_by_the_fetch_that_needs_the_page_and_then_retried():
+    failures = [OperationalError("rows request failed")]
+
+    def fetch(offset):
+        if offset == 2 and failures:
+            raise failures.pop()
+
+    client = _client_over_pages(PREFETCH_PAGES, fetch=fetch)
+    cursor = _prefetching_cursor(client)
+    cursor.execute("SELECT a FROM t")
+
+    # The failure stays hidden while the caller reads rows that arrived fine...
+    assert cursor.fetchmany(2) == [(1,), (2,)]
+    # ...and is raised, in the caller's thread, by the fetch that needs the page.
+    with pytest.raises(OperationalError, match="rows request failed"):
+        cursor.fetchone()
+    # The next fetch asks for the same page again: nothing is skipped.
+    assert cursor.fetchall() == [(3,), (4,), (5,)]
+    assert _requested_offsets(client) == [2, 2, 4]
+
+
+def test_prefetch_error_on_a_page_never_read_is_not_raised():
+    failed = threading.Event()
+
+    def fetch(offset):
+        failed.set()
+        raise OperationalError("rows request failed")
+
+    client = _client_over_pages(PREFETCH_PAGES, fetch=fetch)
+    cursor = _prefetching_cursor(client)
+    cursor.execute("SELECT a FROM t")
+    assert failed.wait(5)
+
+    assert cursor.fetchmany(2) == [(1,), (2,)]
+    cursor.close()
+
+
+def test_page_that_fails_to_decode_is_fetched_again_not_skipped():
+    client = _client_over_pages(PREFETCH_PAGES)
+    serve_page = client.fetch_result_chunk.side_effect
+    bad_decodes = [2]
+
+    def fetch_result_chunk(query_id, offset=0, row_limit=1000000):
+        chunk = serve_page(query_id, offset=offset, row_limit=row_limit)
+        if offset in bad_decodes:
+            bad_decodes.remove(offset)
+
+            def fail():
+                raise DataError("Cannot decode a result value: date value out of range")
+
+            return ResultChunk(chunk.row_count, fail)
+        return chunk
+
+    client.fetch_result_chunk.side_effect = fetch_result_chunk
+    cursor = _prefetching_cursor(client)
+    cursor.execute("SELECT a FROM t")
+
+    assert cursor.fetchmany(2) == [(1,), (2,)]
+    with pytest.raises(DataError):
+        cursor.fetchone()
+    # The prefetch of the page after the bad one is dropped; the bad page is fetched again.
+    assert cursor.fetchall() == [(3,), (4,), (5,)]
+    # The dropped prefetch may not have reached the server yet.
+    assert _requested_offsets(client) in ([2, 2, 4], [2, 2, 4, 4])
+
+
+def test_reexecute_discards_the_previous_results_prefetch():
+    release = threading.Event()
+    first = _client_over_pages(PREFETCH_PAGES, fetch=lambda offset: release.wait(5))
+    second = _client_over_pages([[10, 20], [30]], query_id="q2")
+
+    client = create_mock_client()
+    client.execute_query.side_effect = [first.execute_query.return_value, second.execute_query.return_value]
+    client.fetch_results.side_effect = lambda query_id, offset, **kwargs: (
+        first if query_id == "q1" else second
+    ).fetch_results(query_id=query_id, offset=offset, **kwargs)
+    cursor = _prefetching_cursor(client)
+    try:
+        cursor.execute("SELECT a FROM t")
+        # With prefetch off, q2 starts no prefetch of its own to replace q1's.
+        cursor.prefetch = False
+        cursor.execute("SELECT a FROM u")
+
+        # q1's page two (same offset) is still in flight; q2's rows don't wait for it or mix with it.
+        assert cursor.fetchall() == [(10,), (20,), (30,)]
+    finally:
+        release.set()
+
+
+def test_close_with_a_prefetch_in_flight_returns_without_waiting():
+    started, release = threading.Event(), threading.Event()
+
+    def fetch(offset):
+        started.set()
+        release.wait(5)
+
+    cursor = _prefetching_cursor(_client_over_pages(PREFETCH_PAGES, fetch=fetch))
+    try:
+        cursor.execute("SELECT a FROM t")
+        assert started.wait(5)
+        cursor.close()
+        with pytest.raises(InterfaceError):
+            cursor.fetchone()
+    finally:
+        release.set()
+
+
+def test_cancel_from_another_thread_ends_a_fetch_waiting_on_a_prefetch():
+    """The cancelled query's page fails on the server; that error ends the fetch, not a short result."""
+    started, cancelled = threading.Event(), threading.Event()
+
+    def fetch(offset):
+        started.set()
+        assert cancelled.wait(5)
+        raise OperationalError("canceling statement due to user request", sqlstate="57014")
+
+    client = _client_over_pages(PREFETCH_PAGES, fetch=fetch)
+    client.cancel_query.side_effect = lambda query_id: cancelled.set()
+    cursor = _prefetching_cursor(client)
+    cursor.execute("SELECT a FROM t")
+    assert started.wait(5)
+    errors = []
+
+    def read():
+        try:
+            cursor.fetchall()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    cursor.cancel()
+    reader.join(5)
+
+    assert not reader.is_alive()
+    client.cancel_query.assert_called_once_with("q1")
+    assert len(errors) == 1 and isinstance(errors[0], OperationalError)
+    assert errors[0].sqlstate == "57014"

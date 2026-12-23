@@ -6,7 +6,7 @@ These models represent the structure of API responses from the Query API endpoin
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import nanoarrow as na
 
@@ -214,21 +214,24 @@ def _decode_signed_decimal_column(column: "na.Array", scale: int, byte_width: in
     nanoarrow 0.9.0 decodes the little-endian two's-complement value of a
     decimal as an unsigned integer, so -123.45 comes back as a huge positive
     number. The bytes in the Arrow buffer are correct, so read them directly
-    as signed integers and let nanoarrow decide only which slots are NULL.
-    A result with several record batches is a chunked array, so each chunk
-    is decoded on its own.
+    as signed integers, and read NULL slots from the validity bitmap, so
+    nanoarrow never decodes the column itself. A result with several record
+    batches is a chunked array, so each chunk is decoded on its own.
     """
     values: List[Optional[Decimal]] = []
-    for chunk in column.iter_chunks():
-        data = bytes(chunk.buffer(1))
-        for i, decoded in enumerate(chunk.to_pylist()):
-            if decoded is None:
-                values.append(None)
-                continue
-            start = (chunk.offset + i) * byte_width
-            unscaled = int.from_bytes(data[start : start + byte_width], "little", signed=True)
-            # The string constructor is exact; scaleb() would round to the 28-digit decimal context.
-            values.append(Decimal(f"{unscaled}E{-scale}"))
+    exponent = -scale
+    for view in column.iter_chunk_views():
+        offset, length = view.offset, len(view)
+        data = bytes(view.buffer(1))
+        # The string constructor is exact; scaleb() would round to the 28-digit decimal context.
+        chunk: List[Optional[Decimal]] = [
+            Decimal(f"{int.from_bytes(data[start : start + byte_width], 'little', signed=True)}E{exponent}")
+            for start in range(offset * byte_width, (offset + length) * byte_width, byte_width)
+        ]
+        if view.null_count:
+            validity = view.buffer(0).elements(offset, length)
+            chunk = [value if valid else None for valid, value in zip(validity, chunk)]
+        values.extend(chunk)
     return values
 
 
@@ -278,13 +281,16 @@ class QueryResponse:
     Complete response from a query execution or result fetch.
 
     Attributes:
-        data: List of rows, where each row is a list of values
+        data: List of rows, each a tuple of final Python values. Rows come
+            only from from_arrow_bytes()/from_arrow_array(), whose Arrow
+            decoding already yields those values, so the cursor hands them
+            out without converting them.
         metadata: List of column metadata
         returned_rows: Number of rows returned in this response
         status: Query status information (optional, not present in all responses)
     """
 
-    data: List[List[Any]]
+    data: List[Tuple[Any, ...]]
     metadata: List[ColumnMetadata]
     returned_rows: int
     status: Optional[QueryStatus] = None
@@ -308,22 +314,48 @@ class QueryResponse:
         Returns:
             QueryResponse instance
         """
-        with na.ArrayStream.from_readable(raw) as stream:
-            schema = stream.schema
-            array = stream.read_all()
+        schema, array = cls.read_arrow_stream(raw)
+        return cls.from_arrow_array(schema, array, status)
 
+    @staticmethod
+    def read_arrow_stream(raw: bytes) -> Tuple["na.Schema", "na.Array"]:
+        """
+        Read an Arrow IPC stream into a nanoarrow schema and array.
+
+        This is the cheap half of from_arrow_bytes(): it copies the stream's
+        buffers but builds no Python values, and len(array) is the row count.
+        """
+        with na.ArrayStream.from_readable(raw) as stream:
+            return stream.schema, stream.read_all()
+
+    @classmethod
+    def from_arrow_array(
+        cls, schema: "na.Schema", array: "na.Array", status: Optional[QueryStatus] = None
+    ) -> "QueryResponse":
+        """
+        Decode the schema and array from read_arrow_stream() into rows of Python values.
+
+        Raises:
+            DataError: If a value cannot be represented in Python (e.g. a date
+                beyond year 9999)
+        """
         metadata = [ColumnMetadata.from_arrow_field(field) for field in schema.fields]
+        # Decode one column at a time and zip the columns into row tuples:
+        # far cheaper than building a Python tuple per row and then patching
+        # the decimal columns into it.
+        columns = []
         try:
-            rows = [list(row) for row in array.iter_tuples()]
+            for index, field in enumerate(schema.fields):
+                column = array.child(index)
+                if field.type in (na.Type.DECIMAL128, na.Type.DECIMAL256):
+                    byte_width = 16 if field.type == na.Type.DECIMAL128 else 32
+                    columns.append(_decode_signed_decimal_column(column, field.scale, byte_width))
+                else:
+                    columns.append(column.to_pylist())
         except (OverflowError, ValueError) as e:
             # e.g. a date or timestamp outside the range Python can represent
             raise DataError(f"Cannot decode a result value: {e}") from e
-        for index, field in enumerate(schema.fields):
-            if field.type in (na.Type.DECIMAL128, na.Type.DECIMAL256):
-                byte_width = 16 if field.type == na.Type.DECIMAL128 else 32
-                column = _decode_signed_decimal_column(array.child(index), field.scale, byte_width)
-                for row, value in zip(rows, column):
-                    row[index] = value
+        rows: List[Tuple[Any, ...]] = list(zip(*columns)) if columns else [()] * len(array)
 
         return cls(
             data=rows,
@@ -331,3 +363,25 @@ class QueryResponse:
             returned_rows=len(rows),
             status=status,
         )
+
+
+@dataclass(frozen=True)
+class ResultChunk:
+    """
+    One page of query results, read off the wire but not yet decoded into Python rows.
+
+    The cursor reads row_count to work out where the next page starts, so it
+    can request that page before it pays for decode().
+
+    Attributes:
+        row_count: Number of rows in the page
+        decode: Builds the QueryResponse for the page
+    """
+
+    row_count: int
+    decode: Callable[[], QueryResponse]
+
+    @classmethod
+    def of(cls, response: QueryResponse) -> "ResultChunk":
+        """Wrap an already-decoded response."""
+        return cls(len(response.data), lambda: response)

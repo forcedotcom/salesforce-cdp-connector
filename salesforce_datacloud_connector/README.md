@@ -434,6 +434,19 @@ This connector follows
 - `rowcount` — total rows in the result set, reported by the server after
   `execute()` (`-1` before any query is executed).
 - `arraysize` — default fetch size for `fetchmany()`.
+- `prefetch` — extension, off by default. Set `cursor.prefetch = True` before
+  `execute()` to fetch the next chunk of a large result (one that comes back
+  in more than one chunk) on a background thread while the current one is
+  read, so the wait for each chunk overlaps the work on the one before it.
+  Enabling it means:
+  - The connection's HTTP session is used from that thread too. A session
+    passed through `HttpOptions(session=...)` must be safe to use from more
+    than one thread.
+  - A result read only partway may download one chunk (up to 20 MB) that is
+    never read. Closing the cursor or running another query does not stop
+    that download; its rows are discarded.
+  - An error fetching a chunk is raised by the fetch call that needs that
+    chunk, and the next call asks for the chunk again.
 
 ### Exception hierarchy
 
