@@ -158,10 +158,10 @@ class Connection:
         close() rolls it back. Data Cloud connections stay read-only, so a
         transaction groups reads.
 
-        The isolation level is READ COMMITTED: each statement sees the data
-        committed before it started, so two statements in one transaction can
-        see different data if another session commits in between. There is no
-        snapshot shared by the whole transaction.
+        The guaranteed isolation level is READ COMMITTED: a statement never
+        sees changes another session has not committed. Do not rely on a
+        snapshot shared by the whole transaction, or on its absence; a server
+        may isolate transactions more strongly.
 
         A transaction runs in a server session. The server decides whether the
         session outlives it: if the final status of commit() or rollback()

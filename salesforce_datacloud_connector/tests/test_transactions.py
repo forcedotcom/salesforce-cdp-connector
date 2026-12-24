@@ -835,6 +835,62 @@ def test_sqlstate_class_25_is_an_internal_error():
     assert error.sqlstate == "25P02"
 
 
+# --- servers without session support ----------------------------------------
+
+_UNKNOWN_SETTING = "unrecognized configuration parameter 'v3_session_support'"
+
+
+@responses.activate
+def test_begin_on_a_server_without_session_support_raises_not_supported_without_a_retry():
+    _add_failure("42601", _UNKNOWN_SETTING)
+    _add_ok(rows=True)
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    with pytest.raises(NotSupportedError, match="does not support sessions") as raised:
+        cur.execute("SELECT n FROM t")
+
+    assert raised.value.sqlstate == "42601"
+    assert _UNKNOWN_SETTING in str(raised.value)
+    assert _sent() == [("BEGIN", None, "true")]  # the user's statement was never sent
+    # No transaction is open, so autocommit can come back on, and plain queries still run.
+    conn.autocommit = True
+    cur.execute("SELECT n FROM t")
+    assert cur.fetchall() == [(1,)]
+    assert _sent()[1:] == [("SELECT n FROM t", None, None)]
+
+
+@responses.activate
+def test_an_opted_in_statement_on_a_server_without_session_support_raises_not_supported_once():
+    _add_failure("42601", _UNKNOWN_SETTING)
+    conn = _connect(query_settings={"v3_session_support": "true"})
+
+    with pytest.raises(NotSupportedError, match="does not support sessions"):
+        conn.cursor().execute("SET timezone = 'Europe/Berlin'")
+
+    # Sent once, and never again without the setting.
+    assert _sent() == [("SET timezone = 'Europe/Berlin'", None, "true")]
+
+
+@pytest.mark.parametrize(
+    "query_settings, message",
+    [
+        ({"v3_session_support": "true"}, 'syntax error at or near "SELEC"'),
+        (None, _UNKNOWN_SETTING),  # the setting was not sent, so the error is not about it
+    ],
+)
+@responses.activate
+def test_other_42601_errors_stay_programming_errors(query_settings, message):
+    _add_failure("42601", message)
+    conn = _connect(query_settings=query_settings)
+
+    with pytest.raises(ProgrammingError) as raised:
+        conn.cursor().execute("SELEC 1")
+
+    assert type(raised.value) is ProgrammingError
+    assert len(_sent()) == 1
+
+
 # --- commit outcomes --------------------------------------------------------
 
 

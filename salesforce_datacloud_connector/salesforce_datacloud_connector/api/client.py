@@ -22,7 +22,13 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import requests
 
-from ..exceptions import Error, OperationalError, ProgrammingError, map_http_error_to_exception
+from ..exceptions import (
+    Error,
+    NotSupportedError,
+    OperationalError,
+    ProgrammingError,
+    map_http_error_to_exception,
+)
 from ..http_options import HttpOptions
 from .models import _SESSION_TOKEN, QueryResponse, QueryStatus
 from .param_encoding import encode_parameter
@@ -72,6 +78,22 @@ def _commit_outcome_unknown(reason: str) -> OperationalError:
     return OperationalError(f"Commit outcome unknown: {reason}", sqlstate="08007")
 
 
+def _session_support_unsupported(error: ProgrammingError) -> NotSupportedError:
+    """Turn the server's rejection of the session setting into NotSupportedError, keeping its details."""
+    unsupported = NotSupportedError(
+        f"The server does not support sessions: it rejected the query setting {SESSION_SUPPORT_SETTING}, "
+        "which transactions (autocommit off) and the session opt-in need. The statement was not retried.\n"
+        f"{error.message}",
+        http_status=error.http_status,
+        sqlstate=error.sqlstate,
+        details=error.details,
+        trace_id=error.trace_id,
+        session_token=error.session_token,
+    )
+    unsupported._reported_in_status = getattr(error, "_reported_in_status", False)
+    return unsupported
+
+
 def build_user_agent(caller_user_agent: Optional[str] = None) -> str:
     """
     Build the User-Agent header value.
@@ -118,7 +140,9 @@ class DataCloudQueryClient:
     * a request whose session is gone (for example expired) fails with SQLSTATE
       ``08003``.
 
-    The server needs its transaction support enabled. Connection drives this
+    The server needs its transaction support enabled. A server without session
+    support rejects the setting with SQLSTATE ``42601``; that raises
+    NotSupportedError and the statement is not sent again. Connection drives this
     through begin_transaction(), execute_query(..., session_token=...),
     commit_transaction() and rollback_transaction().
     """
@@ -619,9 +643,21 @@ class DataCloudQueryClient:
             # fetch and cancel use the query id.
             extra_headers = {SESSION_TOKEN_HEADER: session_token}
 
-        return self._make_request(
-            "POST", self._base_url, json_data=request_body, accept=_ARROW_MEDIA_TYPE, extra_headers=extra_headers
-        )
+        try:
+            return self._make_request(
+                "POST", self._base_url, json_data=request_body, accept=_ARROW_MEDIA_TYPE, extra_headers=extra_headers
+            )
+        except ProgrammingError as error:
+            # A server without session support rejects the setting as an unknown
+            # parameter (42601). Report that clearly; never strip the setting and
+            # resend, which would run the statement outside any session.
+            if (
+                SESSION_SUPPORT_SETTING in merged_settings
+                and error.sqlstate == "42601"
+                and SESSION_SUPPORT_SETTING in error.message
+            ):
+                raise _session_support_unsupported(error) from error
+            raise
 
     def _query_response(self, response: requests.Response) -> QueryResponse:
         """Decode a successful response to the query POST: status header first, then the Arrow body."""

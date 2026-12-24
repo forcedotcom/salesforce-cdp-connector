@@ -400,10 +400,10 @@ with conn.transaction():
 - The first statement after autocommit is turned off, or after `commit()` /
   `rollback()`, opens the transaction. Every cursor of the connection runs in
   it, one statement at a time, even across threads.
-- The isolation level is READ COMMITTED: each statement sees the data committed
-  before it started. Two statements in one transaction can see different data
-  if another session commits in between; there is no snapshot shared by the
-  whole transaction.
+- The guaranteed isolation level is READ COMMITTED: a statement never sees
+  changes another session has not committed. Do not rely on a snapshot shared
+  by the whole transaction, or on its absence; a server may isolate
+  transactions more strongly.
 - The connection stays read-only: DML/DDL is still rejected. Transaction
   control SQL (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, ...) is rejected with
   `ProgrammingError`; use the connection's methods instead.
@@ -433,6 +433,11 @@ with conn.transaction():
   in with `query_settings={"v3_session_support": "true"}`, which the server must
   support. Without it, autocommit statements carry no session setting or token
   unless a transaction left a session.
+- A server without session support rejects the `v3_session_support` setting
+  (SQLSTATE `42601`). `BEGIN`, or any statement on a connection that opts in,
+  then raises `NotSupportedError`, and the statement is not sent again without
+  the setting. Connections that keep autocommit on and don't opt in send no
+  session setting, so they work on such a server as before.
 - The server needs its transaction support enabled, and every query service
   instance must read the `x-hyperdb-session-token` request header. Without
   transaction support, the first statement fails with `OperationalError`
