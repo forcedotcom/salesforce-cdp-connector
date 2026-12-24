@@ -415,10 +415,20 @@ with conn.transaction():
   status cannot be obtained (no response, a response that cannot be decoded,
   or a failed status poll while the commit is still running), it raises
   SQLSTATE `08007` (outcome unknown). Such a commit is neither retried nor
-  rolled back, and the next transaction starts in a new session.
+  rolled back, and the next statement starts a new session.
 - `close()` rolls back an open transaction.
-- Transactions run in a server session. After `commit()` or `rollback()`, the
-  next transaction reuses that session, or starts a new one if it is gone.
+- Transactions run in a server session, and the server decides whether the
+  session outlives them. If the final status of `commit()` or `rollback()`
+  carries a session token, later statements, autocommit ones included, run in
+  that session, so session state such as `SET` values is kept; otherwise the
+  session ends with the transaction. Statements in a session run one at a time.
+- Sessions can disappear, for example when they expire. A new transaction then
+  starts a new session; any other statement raises the server's error
+  (SQLSTATE `08003`), and the next statement runs without a session.
+- With autocommit on, a `SET` starts a session only on a connection that opts
+  in with `query_settings={"v3_session_support": "true"}`, which the server must
+  support. Without it, autocommit statements carry no session setting or token
+  unless a transaction left a session.
 - The server needs its transaction support enabled, and every query service
   instance must read the `x-hyperdb-session-token` request header. Without
   transaction support, the first statement fails with `OperationalError`

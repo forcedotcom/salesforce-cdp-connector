@@ -3,7 +3,9 @@
 BEGIN/COMMIT/ROLLBACK run as statements on POST /api/v3/query with the query
 setting v3_session_support=true. Each final status carries "sessionToken" for
 the next request, which sends it in the x-hyperdb-session-token header (never
-in the body). The token a COMMIT or ROLLBACK returns is sent with the next BEGIN.
+in the body). The session outlives the transaction: the token a COMMIT or
+ROLLBACK returns is sent with the next statement, autocommit or not, and with
+the next BEGIN.
 """
 
 import base64
@@ -480,19 +482,160 @@ def test_the_rollback_after_a_failed_statement_keeps_the_session_for_the_next_be
 
 
 @responses.activate
-def test_autocommit_statements_do_not_use_the_kept_session():
+def test_autocommit_statements_run_in_the_session_until_a_status_has_no_token():
     _add_ok("s1")
     _add_ok("s1")
     _add_ok("s2")  # COMMIT
+    _add_ok("s3")
+    _add_ok()  # no token: no session state remains
     _add_ok()
     conn = _connect(autocommit=False)
     conn.cursor().execute("SELECT 1")
     conn.commit()
 
     conn.autocommit = True
-    conn.cursor().execute("SELECT 2")
+    cur = conn.cursor()
+    for n in (2, 3, 4):
+        cur.execute(f"SELECT {n}")
 
-    assert _sent()[-1] == ("SELECT 2", None, None)
+    assert _sent()[-3:] == [("SELECT 2", "s2", "true"), ("SELECT 3", "s3", "true"), ("SELECT 4", None, None)]
+
+
+@responses.activate
+def test_an_autocommit_set_with_session_support_keeps_its_session():
+    _add_ok("s1")  # SET starts a session
+    _add_ok("s2", rows=True)
+    conn = _connect(query_settings={"v3_session_support": "true"})
+    cur = conn.cursor()
+
+    cur.execute("SET timezone = 'Europe/Berlin'")
+    cur.execute("SHOW timezone")
+
+    assert _sent() == [("SET timezone = 'Europe/Berlin'", None, "true"), ("SHOW timezone", "s1", "true")]
+
+
+@responses.activate
+def test_session_state_survives_commit_rollback_and_autocommit_changes():
+    _add_ok("s1")  # BEGIN
+    _add_ok("s2")  # SET
+    _add_ok("s3")  # COMMIT
+    _add_ok("s4", rows=True)  # SHOW, autocommit
+    _add_ok("s5")  # BEGIN
+    _add_ok("s6", rows=True)
+    _add_ok("s7")  # ROLLBACK
+    _add_ok("s8", rows=True)  # SHOW, autocommit
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    cur.execute("SET timezone = 'Europe/Berlin'")
+    conn.commit()
+    conn.autocommit = True
+    cur.execute("SHOW timezone")
+    conn.autocommit = False
+    cur.execute("SELECT n FROM t")
+    conn.rollback()
+    conn.autocommit = True
+    cur.execute("SHOW timezone")
+
+    assert _sent() == [
+        ("BEGIN", None, "true"),
+        ("SET timezone = 'Europe/Berlin'", "s1", "true"),
+        ("COMMIT", "s2", "true"),
+        ("SHOW timezone", "s3", "true"),
+        ("BEGIN", "s4", "true"),
+        ("SELECT n FROM t", "s5", "true"),
+        ("ROLLBACK", "s6", "true"),
+        ("SHOW timezone", "s7", "true"),
+    ]
+
+
+@responses.activate
+def test_a_failed_autocommit_statement_keeps_the_session():
+    _add_ok("s1")  # SET
+    _add_failure("22012", "division by zero")
+    _add_ok("s1", rows=True)
+    conn = _connect(query_settings={"v3_session_support": "true"})
+    cur = conn.cursor()
+
+    cur.execute("SET timezone = 'Europe/Berlin'")
+    with pytest.raises(DataError):
+        cur.execute("SELECT 1/0")
+    cur.execute("SHOW timezone")
+
+    assert [token for _, token, _ in _sent()] == [None, "s1", "s1"]
+
+
+@responses.activate
+def test_an_autocommit_statement_whose_session_is_gone_drops_the_token():
+    _add_ok("s1")  # SET
+    _add_failure("08003", "the transaction does not exist")  # the session expired
+    _add_ok(rows=True)
+    conn = _connect(query_settings={"v3_session_support": "true"})
+    cur = conn.cursor()
+
+    cur.execute("SET timezone = 'Europe/Berlin'")
+    with pytest.raises(OperationalError) as err:
+        cur.execute("SHOW timezone")
+    assert err.value.sqlstate == "08003"
+    cur.execute("SHOW timezone")
+
+    assert [token for _, token, _ in _sent()] == [None, "s1", None]
+
+
+@responses.activate
+def test_a_commit_that_ends_the_session_leaves_later_statements_without_one():
+    _add_ok("s1")  # BEGIN
+    _add_ok("s1")
+    _add_ok()  # COMMIT: the session ended with the transaction
+    _add_ok(rows=True)  # autocommit
+    _add_ok("s2")  # BEGIN
+    _add_ok("s2")
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    cur.execute("SELECT 1")
+    conn.commit()
+    conn.autocommit = True
+    cur.execute("SELECT 2")
+    conn.autocommit = False
+    cur.execute("SELECT 3")
+
+    assert _sent()[2:] == [
+        ("COMMIT", "s1", "true"),
+        ("SELECT 2", None, None),
+        ("BEGIN", None, "true"),
+        ("SELECT 3", "s2", "true"),
+    ]
+
+
+@responses.activate
+def test_a_session_started_without_a_token_never_replaces_the_transaction_token():
+    # A SET sent before autocommit was turned off finishes after BEGIN: its
+    # session must not take the place of the transaction's.
+    set_sent, release_set = threading.Event(), threading.Event()
+
+    def respond(request):
+        sql = json.loads(request.body)["sql"]
+        if sql.startswith("SET"):
+            set_sent.set()
+            release_set.wait(5)
+            return 200, {"x-hyperdb-status": json.dumps(_status("other"))}, b""
+        token = "s1" if sql == "BEGIN" else request.headers[TOKEN_HEADER]
+        return 200, {"x-hyperdb-status": json.dumps(_status(token))}, b""
+
+    responses.add_callback(responses.POST, QUERY_URL, callback=respond)
+    conn = _connect(query_settings={"v3_session_support": "true"})
+    setter = threading.Thread(target=conn.cursor().execute, args=("SET timezone = 'UTC'",))
+    setter.start()
+    assert set_sent.wait(5)
+    conn.autocommit = False
+    cur = conn.cursor()
+    cur.execute("SELECT 1")
+    release_set.set()
+    setter.join()
+    cur.execute("SELECT 2")
+
+    assert ("SELECT 2", "s1", "true") in _sent()
 
 
 @responses.activate
@@ -709,6 +852,45 @@ def test_commit_whose_poll_gives_up_is_unknown(monkeypatch):
     assert "ROLLBACK" not in _sql_sent()
 
 
+@responses.activate
+def test_a_failed_row_fetch_keeps_the_token_of_the_completed_status_for_rollback(monkeypatch):
+    monkeypatch.setattr(DataCloudQueryClient, "MAX_RETRIES", 0)
+    _add_ok("s1")  # BEGIN
+    _add_ok("s1", queryId="q2", completionStatus="RUNNING", progress=0.0)
+    completed = _status("s2", queryId="q2", completionStatus="RESULTS_PRODUCED", rowCount=1, chunkCount=1)
+    responses.add(responses.GET, f"{QUERY_URL}/q2", json=completed, status=200)
+    responses.add(responses.GET, f"{QUERY_URL}/q2/rows", status=503)
+    _add_ok("s3")  # ROLLBACK
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    with pytest.raises(DatabaseError):
+        cur.execute("SELECT n FROM t")
+    conn.rollback()
+
+    assert _sent()[-1] == ("ROLLBACK", "s2", "true")
+
+
+@responses.activate
+def test_a_failed_row_fetch_in_autocommit_keeps_the_token_of_the_completed_status(monkeypatch):
+    monkeypatch.setattr(DataCloudQueryClient, "MAX_RETRIES", 0)
+    _add_ok("s1")  # SET
+    _add_ok("s1", queryId="q2", completionStatus="RUNNING", progress=0.0)
+    completed = _status("s2", queryId="q2", completionStatus="RESULTS_PRODUCED", rowCount=1, chunkCount=1)
+    responses.add(responses.GET, f"{QUERY_URL}/q2", json=completed, status=200)
+    responses.add(responses.GET, f"{QUERY_URL}/q2/rows", status=503)
+    _add_ok("s3", rows=True)
+    conn = _connect(query_settings={"v3_session_support": "true"})
+    cur = conn.cursor()
+    cur.execute("SET timezone = 'Europe/Berlin'")
+
+    with pytest.raises(DatabaseError):
+        cur.execute("SELECT n FROM t")
+    cur.execute("SHOW timezone")
+
+    assert _sent()[-1] == ("SHOW timezone", "s2", "true")
+
+
 # --- rollback / close -------------------------------------------------------
 
 
@@ -810,6 +992,69 @@ def test_statements_from_several_threads_never_overlap_in_a_transaction():
     assert peak[0] == 1
     assert _sql_sent().count("BEGIN") == 1
     assert _sql_sent()[-1] == "COMMIT"
+
+
+@responses.activate
+def test_autocommit_statements_in_a_session_never_overlap():
+    active, peak = [0], [0]
+    lock = threading.Lock()
+
+    def respond(request):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        with lock:
+            active[0] -= 1
+        return 200, {"x-hyperdb-status": json.dumps(_status("s1"))}, b""
+
+    responses.add_callback(responses.POST, QUERY_URL, callback=respond)
+    conn = _connect(query_settings={"v3_session_support": "true"})
+    conn.cursor().execute("SET timezone = 'UTC'")
+    errors = []
+
+    def run(n):
+        try:
+            conn.cursor().execute(f"SELECT {n}")
+        except Exception as error:  # surfaced below
+            errors.append(error)
+
+    threads = [threading.Thread(target=run, args=(n,)) for n in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert peak[0] == 1
+    assert all(token == "s1" for _, token, _ in _sent()[1:])
+
+
+@responses.activate
+def test_autocommit_statements_without_a_session_still_run_side_by_side():
+    both_sent = threading.Barrier(2, timeout=5)  # broken if the statements ran one at a time
+
+    def respond(request):
+        both_sent.wait()
+        return 200, {"x-hyperdb-status": json.dumps(_status())}, b""
+
+    responses.add_callback(responses.POST, QUERY_URL, callback=respond)
+    conn = _connect()
+    errors = []
+
+    def run(n):
+        try:
+            conn.cursor().execute(f"SELECT {n}")
+        except Exception as error:  # surfaced below
+            errors.append(error)
+
+    threads = [threading.Thread(target=run, args=(n,)) for n in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
 
 
 # --- autocommit attribute ---------------------------------------------------

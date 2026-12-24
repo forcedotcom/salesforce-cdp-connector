@@ -104,15 +104,19 @@ class DataCloudQueryClient:
     Transactions follow the query service's session-token contract, all over
     ``POST /api/v3/query``:
 
-    * every request in a transaction sets the query setting ``v3_session_support=true``;
+    * ``BEGIN`` and every request that carries a session token set the query
+      setting ``v3_session_support=true``;
     * a ``BEGIN`` sent without a token starts a new session, and its final status
       carries ``sessionToken``;
     * later statements, ``COMMIT`` and ``ROLLBACK`` included, send the latest token
       in the ``x-hyperdb-session-token`` header of that request only. The token is
       never put in the request body, which the server rejects;
-    * each successful final status carries the token for the next request. The
-      session outlives the transaction, so the token a ``COMMIT`` or ``ROLLBACK``
-      returns can be sent with the next ``BEGIN`` to keep using the session.
+    * each successful final status carries the token for the next request, or
+      none when no session state remains. If the server keeps the session after
+      the transaction, the token a ``COMMIT`` or ``ROLLBACK`` returns is sent
+      with the next statement, autocommit or not, to keep using the session;
+    * a request whose session is gone (for example expired) fails with SQLSTATE
+      ``08003``.
 
     The server needs its transaction support enabled. Connection drives this
     through begin_transaction(), execute_query(..., session_token=...),
