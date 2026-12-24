@@ -4,6 +4,7 @@ Data models for Salesforce Data Cloud Query API responses.
 These models represent the structure of API responses from the Query API endpoints.
 """
 
+import re
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, List, Optional, Tuple
@@ -11,6 +12,10 @@ from typing import Any, List, Optional, Tuple
 import nanoarrow as na
 
 from ..exceptions import DataError, NotSupportedError
+
+# A session token travels in a request header: printable ASCII without spaces,
+# the same characters the query service accepts in x-hyperdb-session-token.
+_SESSION_TOKEN = re.compile(r"[\x21-\x7e]+")
 
 
 @dataclass
@@ -25,6 +30,11 @@ class QueryStatus:
         row_count: Total number of rows in the result set
         chunk_count: Number of chunks the results are divided into
         expiration_time: When the query results expire (if applicable)
+        session_token: Session token, returned when the request opted in with
+            v3_session_support. The next request in the session sends it in the
+            x-hyperdb-session-token header. A COMMIT or ROLLBACK returns one
+            only if the session outlives the transaction; a status without one
+            means the session has ended.
     """
 
     query_id: str
@@ -33,6 +43,7 @@ class QueryStatus:
     row_count: int
     chunk_count: int
     expiration_time: Optional[str] = None
+    session_token: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "QueryStatus":
@@ -51,6 +62,14 @@ class QueryStatus:
         if completion_status.upper() == "RUNNING_OR_UNSPECIFIED":
             completion_status = "RUNNING"
 
+        # A malformed token is an error, not "no token": treating it as absent would
+        # end the transaction on the client and silently start a new one.
+        session_token = data.get("sessionToken")
+        if session_token is not None and not isinstance(session_token, str):
+            raise TypeError("sessionToken must be a string")
+        if session_token and not _SESSION_TOKEN.fullmatch(session_token):
+            raise ValueError("sessionToken must be printable ASCII without spaces")
+
         return cls(
             query_id=data.get("queryId", ""),
             completion_status=completion_status,
@@ -58,6 +77,7 @@ class QueryStatus:
             row_count=data.get("rowCount", 0),
             chunk_count=data.get("chunkCount", 0),
             expiration_time=data.get("expirationTime"),
+            session_token=session_token or None,
         )
 
     def is_complete(self) -> bool:

@@ -370,6 +370,81 @@ A timeout raises `OperationalError`. The query submission is never retried
 automatically, because each attempt would start another query on the server;
 idempotent calls (token requests, status polls, row fetches) are retried.
 
+### Transactions
+
+By default each statement commits on its own (`autocommit=True`). Turn
+autocommit off to run several statements in one server-side transaction, ended
+by `commit()` or `rollback()`:
+
+```python
+conn = sfdc.connect(..., autocommit=False)
+cur = conn.cursor()
+cur.execute("SELECT count(*) FROM orders")
+cur.execute("SELECT sum(total) FROM orders")
+conn.commit()
+```
+
+Or for one block, which commits when it ends and rolls back if it raises:
+
+```python
+with conn.transaction():
+    cur.execute("SELECT count(*) FROM orders")
+    cur.execute("SELECT sum(total) FROM orders")
+```
+
+- `autocommit` is keyword-only in `connect()` and can also be set on the
+  connection (`conn.autocommit = False`), but not while a transaction is open.
+- A `transaction()` block stays one transaction: inside it, `commit()`,
+  `rollback()`, changing `autocommit`, and a nested `transaction()` raise
+  `ProgrammingError`. Raise an exception to roll the block back.
+- The first statement after autocommit is turned off, or after `commit()` /
+  `rollback()`, opens the transaction. Every cursor of the connection runs in
+  it, one statement at a time, even across threads.
+- The guaranteed isolation level is READ COMMITTED: a statement never sees
+  changes another session has not committed. Do not rely on a snapshot shared
+  by the whole transaction, or on its absence; a server may isolate
+  transactions more strongly.
+- The connection stays read-only: DML/DDL is still rejected. Transaction
+  control SQL (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, ...) is rejected with
+  `ProgrammingError`; use the connection's methods instead.
+- After a statement fails, further statements raise `InternalError`
+  (SQLSTATE `25P02`) until `rollback()`, and `commit()` rolls back and raises
+  `OperationalError` (SQLSTATE `40000`).
+- A commit the server rejects raises `OperationalError`, for example SQLSTATE
+  `40001` for a conflict; rerun the whole transaction. When the commit's final
+  status cannot be obtained (no response, an error response without the
+  server's query status, such as a gateway's 502, 503 or 504, a response that
+  cannot be decoded, or a failed status poll while the commit is still
+  running), it raises
+  SQLSTATE `08007` (outcome unknown). Such a commit is neither retried nor
+  rolled back, and the next statement starts a new session.
+- `close()` rolls back an open transaction.
+- Transactions run in a server session, and the server decides whether the
+  session outlives them. If the final status of `commit()` or `rollback()`
+  carries a session token, later statements, autocommit ones included, run in
+  that session, so session state such as `SET` values is kept; otherwise the
+  session ends with the transaction. A failed statement does not end the
+  session: the next statement sends the token the failed statement's status
+  carried, or the current one. Statements in a session run one at a time.
+- Sessions can disappear, for example when they expire. A new transaction then
+  starts a new session; any other statement raises the server's error
+  (SQLSTATE `08003`), and the next statement runs without a session.
+- With autocommit on, a `SET` starts a session only on a connection that opts
+  in with `query_settings={"v3_session_support": "true"}`, which the server must
+  support. Without it, autocommit statements carry no session setting or token
+  unless a transaction left a session.
+- A server without session support rejects the `v3_session_support` setting
+  (SQLSTATE `42601`). `BEGIN`, or any statement on a connection that opts in,
+  then raises `NotSupportedError`, and the statement is not sent again without
+  the setting. Connections that keep autocommit on and don't opt in send no
+  session setting, so they work on such a server as before.
+- The server needs its transaction support enabled, and every query service
+  instance must read the `x-hyperdb-session-token` request header. Without
+  transaction support, the first statement fails with `OperationalError`
+  ("BEGIN returned no session token"). A statement whose answer has no session
+  token may have run outside the transaction: it raises `OperationalError` and
+  the transaction must be rolled back.
+
 ### Cursor array size
 
 ```python
@@ -404,8 +479,12 @@ This connector follows
 
 - `cursor()` — create a new cursor.
 - `close()` — close the connection.
-- `commit()` — no-op (read-only driver).
-- `rollback()` — no-op (read-only driver).
+- `commit()` — commit the open transaction; a no-op with autocommit on.
+- `rollback()` — roll back the open transaction; a no-op with autocommit on.
+- `autocommit` — whether each statement commits on its own (default `True`).
+  See [Transactions](#transactions).
+- `transaction()` — context manager that runs a block in one transaction
+  (extension).
 
 #### Cursor
 
@@ -434,6 +513,7 @@ This connector follows
 - `rowcount` — total rows in the result set, reported by the server after
   `execute()` (`-1` before any query is executed).
 - `arraysize` — default fetch size for `fetchmany()`.
+- `connection` — the connection that created the cursor (extension).
 
 ### Exception hierarchy
 

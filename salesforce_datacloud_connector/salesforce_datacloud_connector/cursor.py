@@ -6,15 +6,22 @@ The Cursor class executes queries and manages result retrieval.
 
 import re
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from .api.client import DataCloudQueryClient
 from .api.models import ColumnMetadata, QueryStatus
 from .exceptions import DataError, Error, InterfaceError, NotSupportedError, OperationalError, ProgrammingError
 from .types import build_description_tuple, convert_datacloud_value
 
+if TYPE_CHECKING:
+    from .connection import Connection
+
 # Leading whitespace and SQL comments, which the server ignores before the first keyword.
 _LEADING_NOISE = re.compile(r"(?:\s+|/\*.*?\*/|--[^\n]*)*", re.DOTALL)
+_FIRST_WORD = re.compile(r"[A-Za-z]+")
+# Connection owns transactions (autocommit, commit(), rollback()); SQL that opened or
+# ended one behind its back would leave the driver and the server out of step.
+_TRANSACTION_CONTROL = frozenset({"BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE"})
 
 
 class Cursor:
@@ -28,14 +35,17 @@ class Cursor:
     # Cursor attributes per DB-API 2.0
     arraysize = 1  # Default number of rows to fetch with fetchmany()
 
-    def __init__(self, client: DataCloudQueryClient):
+    def __init__(self, client: DataCloudQueryClient, connection: Optional["Connection"] = None):
         """
         Initialize cursor.
 
         Args:
             client: API client for executing queries
+            connection: The Connection that created the cursor (DB-API's optional
+                ``cursor.connection``). Statements run in its open transaction.
         """
         self._client = client
+        self.connection = connection
         self._query_id: Optional[str] = None
         self._metadata: List[ColumnMetadata] = []
         self._buffer: List[List[Any]] = []  # Current chunk buffer
@@ -193,9 +203,15 @@ class Cursor:
             Self (allows chaining)
 
         Raises:
-            ProgrammingError: For SQL syntax errors, or if operation is not a string
+            ProgrammingError: For SQL syntax errors, if operation is not a string,
+                or for transaction-control SQL (BEGIN, COMMIT, ROLLBACK, ...);
+                use Connection.autocommit, commit() and rollback() instead
             NotSupportedError: For unsupported operations (DML/DDL in V1)
             InterfaceError: If cursor is closed
+            InternalError: If the connection's transaction already failed
+                (SQLSTATE 25P02); call Connection.rollback()
+            OperationalError: In a transaction, if the statement's final status
+                has no session token (it may have run outside the transaction)
         """
         self._check_closed()
 
@@ -215,6 +231,11 @@ class Cursor:
             for cmd in ("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE")
         ):
             raise NotSupportedError("V1 driver is read-only. DML/DDL operations are not supported.")
+        first_word = _FIRST_WORD.match(operation_upper)
+        if first_word and first_word.group(0) in _TRANSACTION_CONTROL:
+            raise ProgrammingError(
+                f"{first_word.group(0)} is not allowed in SQL; use Connection.autocommit, commit() and rollback() instead"
+            )
 
         with self._cancel_lock:
             self._executing = True
@@ -229,7 +250,41 @@ class Cursor:
     def _run_query(
         self, operation: str, parameters: Optional[Dict[str, Any]], settings: Optional[Dict[str, Any]]
     ) -> "Cursor":
-        response = self._client.execute_query(operation, parameters, settings=settings)
+        if self.connection is None:
+            return self._run_statement(operation, parameters, settings, None, lambda status: None)
+        try:
+            return self.connection._run_statement(
+                lambda session_token, completed: self._run_statement(
+                    operation, parameters, settings, session_token, completed
+                )
+            )
+        except BaseException:
+            # The connection can reject a statement after its result arrived (a
+            # status without a session token); a failed execute() exposes no result.
+            self._reset_result()
+            raise
+
+    def _run_statement(
+        self,
+        operation: str,
+        parameters: Optional[Dict[str, Any]],
+        settings: Optional[Dict[str, Any]],
+        session_token: Optional[str],
+        completed: Callable[[QueryStatus], None],
+    ) -> "Cursor":
+        # Without a session token the client is called exactly as before.
+        # completed() gets the final status as soon as the statement has one,
+        # before any rows are fetched, so the connection keeps the session token
+        # it carries even if fetching the rows then fails.
+        extra = {} if session_token is None else {"session_token": session_token}
+        try:
+            response = self._client.execute_query(operation, parameters, settings=settings, **extra)
+        except Error as error:
+            # The statement completed but its inline rows could not be decoded.
+            status = getattr(error, "_completed_status", None)
+            if status is not None:
+                completed(status)
+            raise
         if response.status is None:
             raise OperationalError("Query response did not include a query status")
 
@@ -241,7 +296,9 @@ class Cursor:
             cancelled = self._cancel_requested
         if cancelled:
             try:
-                if not response.status.is_complete():
+                if response.status.is_complete():
+                    completed(response.status)
+                else:
                     self._client.cancel_query(self._query_id)
             except Error:
                 # Best effort: the query may have finished in the meantime. The
@@ -260,12 +317,14 @@ class Cursor:
         # Handle sync vs async responses
         if response.status.is_complete():
             # Synchronous response - data is already available
+            completed(response.status)
             self._buffer = response.data
             self._buffer_offset = 0
             self._fetched_rows = len(response.data)
         else:
             # Asynchronous response - need to poll until complete
             final_status = self._client.poll_until_complete(self._query_id)
+            completed(final_status)
             self._total_row_count = final_status.row_count
             self._query_status = final_status
 
