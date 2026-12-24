@@ -6,7 +6,7 @@ The Cursor class executes queries and manages result retrieval.
 
 import re
 import threading
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from .api.client import DataCloudQueryClient
 from .api.models import ColumnMetadata, QueryStatus
@@ -251,12 +251,10 @@ class Cursor:
         self, operation: str, parameters: Optional[Dict[str, Any]], settings: Optional[Dict[str, Any]]
     ) -> "Cursor":
         if self.connection is None:
-            return self._run_statement(operation, parameters, settings, None, lambda status: None)
+            return self._run_statement(operation, parameters, settings, {})[0]
         try:
-            return self.connection._run_statement(
-                lambda session_token, completed: self._run_statement(
-                    operation, parameters, settings, session_token, completed
-                )
+            return self.connection._run_in_transaction(
+                lambda extra: self._run_statement(operation, parameters, settings, extra)
             )
         except BaseException:
             # The connection can reject a statement after its result arrived (a
@@ -269,14 +267,11 @@ class Cursor:
         operation: str,
         parameters: Optional[Dict[str, Any]],
         settings: Optional[Dict[str, Any]],
-        session_token: Optional[str],
-        completed: Callable[[QueryStatus], None],
-    ) -> "Cursor":
-        # Without a session token the client is called exactly as before.
-        # completed() gets the final status as soon as the statement has one,
-        # before any rows are fetched, so the connection keeps the session token
-        # it carries even if fetching the rows then fails.
-        extra = {} if session_token is None else {"session_token": session_token}
+        extra: Dict[str, str],
+    ) -> Tuple["Cursor", QueryStatus]:
+        # extra is {"session_token": ...} inside a transaction and {} otherwise, so
+        # outside a transaction the client is called exactly as before. The final
+        # status is returned for the connection to take the next token from.
         response = self._client.execute_query(operation, parameters, settings=settings, **extra)
         if response.status is None:
             raise OperationalError("Query response did not include a query status")
@@ -289,9 +284,7 @@ class Cursor:
             cancelled = self._cancel_requested
         if cancelled:
             try:
-                if response.status.is_complete():
-                    completed(response.status)
-                else:
+                if not response.status.is_complete():
                     self._client.cancel_query(self._query_id)
             except Error:
                 # Best effort: the query may have finished in the meantime. The
@@ -310,14 +303,12 @@ class Cursor:
         # Handle sync vs async responses
         if response.status.is_complete():
             # Synchronous response - data is already available
-            completed(response.status)
             self._buffer = response.data
             self._buffer_offset = 0
             self._fetched_rows = len(response.data)
         else:
             # Asynchronous response - need to poll until complete
             final_status = self._client.poll_until_complete(self._query_id)
-            completed(final_status)
             self._total_row_count = final_status.row_count
             self._query_status = final_status
 
@@ -326,7 +317,7 @@ class Cursor:
 
         self._rowcount = self._total_row_count
 
-        return self
+        return self, self._query_status
 
     def executemany(self, operation: str, seq_of_parameters: List[Dict[str, Any]]):
         """

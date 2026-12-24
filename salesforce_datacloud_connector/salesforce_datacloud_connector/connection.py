@@ -8,7 +8,7 @@ import contextlib
 import threading
 import weakref
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterator, List, Optional, TypeVar
+from typing import Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 
 from .api.client import DataCloudQueryClient
 from .api.models import QueryStatus
@@ -26,19 +26,14 @@ _CLOSE_WAIT_SECONDS = 5.0
 
 @dataclass
 class _Transaction:
-    """A server-side transaction this connection has open, in its session."""
+    """A server-side transaction this connection has open."""
 
-    # Set when a statement in the transaction raised. The session token is kept,
-    # since the failed block still needs a ROLLBACK. Like PostgreSQL, the driver
+    # The latest session token the server returned for it.
+    token: str
+    # Set when a statement in the transaction raised. The token is kept, since
+    # the failed block still needs a ROLLBACK. Like PostgreSQL, the driver
     # refuses further statements and turns commit() into a rollback.
     failed: bool = False
-
-
-def _required(token: Optional[str]) -> str:
-    """The session token of an open transaction; BEGIN and every statement in it returned one."""
-    if token is None:
-        raise InternalError("The open transaction has no session token")
-    return token
 
 
 def _check_autocommit(value) -> None:
@@ -110,22 +105,19 @@ class Connection:
             query_settings=query_settings,
         )
 
-        # In a server session, one statement at a time: each completes before the
-        # next is sent with the session token, and commit()/rollback() wait for it.
+        # With autocommit off, one statement at a time: each completes before the
+        # next is sent on the transaction, and commit()/rollback() wait for it.
         # Taken before _txn_lock, never after.
         self._statement_lock = threading.Lock()
-        # Guards _txn, _autocommit, _in_transaction_block and _session_token; held
-        # across begin_transaction().
+        # Guards _txn, _autocommit and _in_transaction_block; held across begin_transaction().
         self._txn_lock = threading.Lock()
         self._txn: Optional[_Transaction] = None
         self._autocommit = autocommit
         # True for the whole of a transaction() block, including before its first
         # statement opens the server transaction (when _txn is still None).
         self._in_transaction_block = False
-        # The session token from the latest final status that carried one, sent
-        # with the next statement (autocommit or not), BEGIN, COMMIT and ROLLBACK.
-        # None when there is no server session, or a final status showed that no
-        # session state remains.
+        # The session token the last COMMIT or ROLLBACK returned, sent with the next
+        # BEGIN so the server session is reused. Guarded by _statement_lock.
         self._session_token: Optional[str] = None
 
     def _check_closed(self):
@@ -155,19 +147,16 @@ class Connection:
         Set it to False to group statements: the first statement after that, or
         after commit()/rollback(), opens a transaction on the server. Every
         cursor of this connection then runs in it until commit() or rollback().
-        close() rolls it back. Data Cloud connections stay read-only, so a
-        transaction groups reads.
+        close() rolls it back. A new transaction reuses the server session the
+        previous one left open, or starts a new session if that one is gone.
+
+        Statements in a transaction run one at a time, even across threads.
+        Data Cloud connections stay read-only, so a transaction groups reads.
 
         The isolation level is READ COMMITTED: each statement sees the data
         committed before it started, so two statements in one transaction can
         see different data if another session commits in between. There is no
         snapshot shared by the whole transaction.
-
-        A transaction runs in a server session, which outlives it: statements
-        after commit() or rollback(), autocommit ones included, run in the same
-        session, so session state such as SET values is kept. A new transaction
-        starts a new session if the kept one is gone. Statements in a session
-        run one at a time, even across threads.
 
         Raises (on assignment):
             ProgrammingError: Changing the value while a transaction is open or
@@ -190,99 +179,49 @@ class Connection:
                     )
             self._autocommit = value
 
-    def _run_statement(self, statement: Callable[[Optional[str], Callable[[QueryStatus], None]], _T]) -> _T:
-        """Run one statement in the connection's session, and in the open transaction when autocommit is off.
+    def _run_in_transaction(self, statement: Callable[[Dict[str, str]], Tuple[_T, QueryStatus]]) -> _T:
+        """Run one statement, in the open transaction when autocommit is off.
 
-        statement(session_token, completed) sends the statement with
-        session_token (None: outside any session) and calls completed() with
-        its final status as soon as it has one, before fetching rows. The
-        session token from that status is kept then, so a later failure, such
-        as a failed row fetch, cannot leave the connection with an older one.
-
-        With autocommit on and no session, the statement runs as without
-        sessions, side by side with others. One that starts a session (SET with
-        the query setting v3_session_support=true) leaves its token for the
-        next statements. Once there is a session, statements run one at a time
-        with its token, and each final status replaces it; a status without one
-        means no session state remains.
-
-        With autocommit off, the first statement opens the transaction, and
-        every final status must carry a token. Any exception marks the
-        transaction failed but keeps the token, because the driver cannot tell
+        statement gets the keyword arguments to pass to the client's execute
+        call and returns (result, final status) once the statement completed.
+        With autocommit on it gets {}, so the client is called exactly as
+        before. With it off, statements run one at a time with
+        {"session_token": ...}: the first opens the transaction, and the token
+        is replaced from each successful final status. Any exception marks the
+        transaction failed but keeps its token, because the driver cannot tell
         whether the server aborted the block, and ROLLBACK still needs it.
 
         Raises:
-            OperationalError: In a transaction, if a statement succeeded but its
-                final status has no session token. A query service that ignores
-                the session-token header answers like that, so the statement may
-                have run outside the transaction; the transaction is marked failed.
+            OperationalError: If a statement succeeded but its final status has
+                no session token. A query service that ignores the session-token
+                header answers like that, so the statement may have run outside
+                the transaction; the transaction is marked failed.
         """
-        with self._txn_lock:
-            no_session = self._autocommit and self._session_token is None
-        if no_session:
-            return statement(None, self._adopt_session)
+        if self._autocommit:
+            return statement({})[0]
         with self._statement_lock:
-            with self._txn_lock:
-                autocommit, token = self._autocommit, self._session_token
-            if autocommit:
-                return statement(token, lambda status: self._continue_session(token, status))
             txn = self._open_transaction()
-            with self._txn_lock:
-                token = self._session_token
             try:
-                return statement(token, self._continue_transaction)
+                result, status = statement({"session_token": txn.token})
             except BaseException:
                 txn.failed = True
                 raise
-
-    def _adopt_session(self, status: QueryStatus) -> None:
-        """Keep the token of a session started by a statement sent without one.
-
-        Such statements run side by side, so a session another statement
-        started meanwhile, or a transaction, is never replaced.
-        """
-        with self._txn_lock:
-            if self._session_token is None:
-                self._session_token = status.session_token
-
-    def _continue_session(self, sent_token: Optional[str], status: QueryStatus) -> None:
-        """Keep the token an autocommit statement's final status carries. Called under _statement_lock."""
-        if sent_token is None:
-            # The session ended before this statement was sent.
-            self._adopt_session(status)
-        else:
-            self._set_session_token(status.session_token)
-
-    def _continue_transaction(self, status: QueryStatus) -> None:
-        """Keep the token of a statement in the transaction. Called under _statement_lock."""
-        if status.session_token is None:
-            raise OperationalError(
-                "The statement's status carried no session token, so it may have run outside the "
-                "transaction; the transaction is marked failed, call rollback()"
-            )
-        self._set_session_token(status.session_token)
-
-    def _set_session_token(self, token: Optional[str]) -> None:
-        with self._txn_lock:
-            self._session_token = token
-
-    def _take_session_token(self) -> Optional[str]:
-        """Return the session token and forget it, for COMMIT and ROLLBACK.
-
-        The caller keeps the token their final status carries. If none arrives,
-        the next statement starts a new session.
-        """
-        with self._txn_lock:
-            token, self._session_token = self._session_token, None
-        return token
+            if status.session_token is None:
+                txn.failed = True
+                raise OperationalError(
+                    "The statement's status carried no session token, so it may have run outside the "
+                    "transaction; the transaction is marked failed, call rollback()"
+                )
+            with self._txn_lock:
+                txn.token = status.session_token
+            return result
 
     def _open_transaction(self) -> _Transaction:
         """Return the open transaction, beginning one if needed. Called under _statement_lock."""
         with self._txn_lock:
             self._check_closed()
             if self._txn is None:
-                self._begin()
-                self._txn = _Transaction()
+                self._txn = _Transaction(self._begin())
             elif self._txn.failed:
                 raise InternalError(
                     "Current transaction is aborted; call rollback() before running more statements",
@@ -290,8 +229,8 @@ class Connection:
                 )
             return self._txn
 
-    def _begin(self) -> None:
-        """Run BEGIN in the connection's session, if it has one, and keep the token it returns.
+    def _begin(self) -> str:
+        """Run BEGIN in the session the last COMMIT or ROLLBACK left, if any; return the token.
 
         Called under both locks. The kept token is used once: if that BEGIN
         fails, for example because the session expired, a BEGIN without a token
@@ -300,11 +239,10 @@ class Connection:
         token, self._session_token = self._session_token, None
         if token is not None:
             try:
-                self._session_token = self._client.begin_transaction(token)
-                return
+                return self._client.begin_transaction(token)
             except Error:
                 pass
-        self._session_token = self._client.begin_transaction()
+        return self._client.begin_transaction()
 
     def _take_transaction(self) -> Optional[_Transaction]:
         """Detach the open transaction, so the next statement starts a new one."""
@@ -312,15 +250,14 @@ class Connection:
             txn, self._txn = self._txn, None
         return txn
 
-    def _rollback_quietly(self, session_token: Optional[str]) -> None:
+    def _rollback_quietly(self, session_token: str) -> None:
         """Best-effort rollback for cleanup paths that already have an outcome to report.
 
-        Called under _statement_lock, after _take_session_token(). Keeps the token
-        the ROLLBACK returns; after a failed ROLLBACK the next statement starts a
-        new session.
+        Called under _statement_lock. Keeps the token the ROLLBACK returns for the
+        next BEGIN; after a failed ROLLBACK the next BEGIN starts a new session.
         """
         try:
-            self._set_session_token(self._client.rollback_transaction(_required(session_token)))
+            self._session_token = self._client.rollback_transaction(session_token)
         except Error:
             pass
 
@@ -348,8 +285,8 @@ class Connection:
             try:
                 txn = self._take_transaction()
                 if txn is not None:
-                    self._rollback_quietly(self._take_session_token())
-                self._set_session_token(None)
+                    self._rollback_quietly(txn.token)
+                self._session_token = None
             finally:
                 self._statement_lock.release()
         http = self._client._http
@@ -372,8 +309,8 @@ class Connection:
                 the commit, e.g. a conflict (SQLSTATE 40001: rerun the whole
                 transaction); or if the commit's final status could not be
                 obtained, so the outcome is unknown (SQLSTATE 08007). After
-                08007 nothing is rolled back, and the next statement starts a
-                new session.
+                08007 nothing is rolled back, and the next transaction starts
+                in a new session.
             DatabaseError: Any other error the server returns for the commit
         """
         self._check_closed()
@@ -387,19 +324,18 @@ class Connection:
             txn = self._take_transaction()
             if txn is None:
                 return
-            token = self._take_session_token()
             if txn.failed:
-                self._rollback_quietly(token)
+                self._rollback_quietly(txn.token)
                 raise OperationalError("Transaction was rolled back because a statement in it failed", sqlstate="40000")
             try:
-                # No token back (or 08007, outcome unknown): the next statement starts a new session.
-                self._set_session_token(self._client.commit_transaction(_required(token)))
+                # No token back (or 08007, outcome unknown): the next BEGIN starts a new session.
+                self._session_token = self._client.commit_transaction(txn.token)
             except Error as error:
                 if error.sqlstate != "08007":
                     # The commit was refused, which can leave a failed block that
                     # still needs ROLLBACK. Not after 08007: the outcome is unknown,
                     # and a rollback must not be mistaken for the answer.
-                    self._rollback_quietly(token)
+                    self._rollback_quietly(txn.token)
                 raise
 
     def rollback(self):
@@ -429,8 +365,7 @@ class Connection:
         with self._statement_lock:  # wait for a statement still running on another thread
             txn = self._take_transaction()
             if txn is not None:
-                token = self._take_session_token()
-                self._set_session_token(self._client.rollback_transaction(_required(token)))
+                self._session_token = self._client.rollback_transaction(txn.token)
 
     @contextlib.contextmanager
     def transaction(self) -> Iterator["Connection"]:
