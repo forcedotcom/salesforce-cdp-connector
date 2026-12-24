@@ -174,3 +174,40 @@ class TestV2WorkflowConfiguration:
         run_config = defaults.get("run", {})
         working_dir = run_config.get("working-directory", "")
         assert working_dir == "salesforce_datacloud_connector", f"Unexpected working directory: {working_dir}"
+
+
+class TestLiveOrgIntegrationTestJobs:
+    """Tests for the integration-test jobs that run tests/test_e2e_live_org.py."""
+
+    SECRETS = ("DATACLOUD_LOGIN_URL", "DATACLOUD_USERNAME", "DATACLOUD_CLIENT_ID", "DATACLOUD_JWT_PRIVATE_KEY")
+
+    @staticmethod
+    def _jobs(workflow):
+        with open(REPO_ROOT / ".github" / "workflows" / workflow, "r") as f:
+            return yaml.safe_load(f)["jobs"]
+
+    @pytest.mark.parametrize("workflow", ["v2-package.yml", "v2-publish.yml"])
+    def test_runs_live_org_test_from_source_with_secrets(self, workflow):
+        """Verify the job passes the JWT secrets and runs the live-org test from the checkout."""
+        steps = self._jobs(workflow)["integration-test"]["steps"]
+        step = next(s for s in steps if s.get("name") == "Run live-org test")
+
+        for name in self.SECRETS:
+            assert step["env"][name] == "${{ secrets.%s }}" % name, f"{workflow} must pass {name}"
+        assert step["run"].startswith("uv run pytest -m e2e tests/test_e2e_live_org.py"), (
+            f"{workflow} must run the live-org test from the checkout"
+        )
+
+    def test_package_job_skips_pull_requests_without_secrets(self):
+        """Verify fork and Dependabot pull requests, which get no secrets, skip the job."""
+        condition = self._jobs("v2-package.yml")["integration-test"]["if"]
+
+        assert "github.event.pull_request.head.repo.full_name == github.repository" in condition
+        assert "dependabot[bot]" in condition
+
+    def test_publish_waits_for_integration_test(self):
+        """Verify a release is only published after the live-org test passes at its tag."""
+        jobs = self._jobs("v2-publish.yml")
+
+        assert jobs["integration-test"]["needs"] == "build"
+        assert "integration-test" in jobs["publish"]["needs"]

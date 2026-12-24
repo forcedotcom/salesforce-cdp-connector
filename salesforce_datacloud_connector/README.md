@@ -565,6 +565,11 @@ uv run pytest -m "not e2e"
 # Include the live-org E2E suite (requires real Salesforce credentials —
 # see tests/test_e2e_real_datacloud.py for the env vars it expects)
 uv run pytest
+
+# Just the live-org check CI runs (JWT with an External Client App:
+# DATACLOUD_LOGIN_URL, DATACLOUD_USERNAME, DATACLOUD_CLIENT_ID,
+# DATACLOUD_JWT_PRIVATE_KEY; see tests/test_e2e_live_org.py for the other flows)
+uv run pytest -m e2e tests/test_e2e_live_org.py
 ```
 
 ### Lint

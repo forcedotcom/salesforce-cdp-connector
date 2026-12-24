@@ -52,3 +52,39 @@ jobs:
           files: coverage.xml
           fail_ci_if_error: true
           verbose: true
+
+  # Runs tests/test_e2e_live_org.py against a real Data Cloud tenant using the
+  # built wheel, like datacloud-jdbc's integration-test job. Pull requests from
+  # forks and from Dependabot get no repository secrets, so they skip this job.
+  integration-test:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: salesforce_datacloud_connector
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: salesforce_datacloud_connector/uv.lock
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: uv sync --python 3.11 --all-extras --dev --locked
+
+      - name: Run live-org test
+        env:
+          DATACLOUD_LOGIN_URL: ${{ secrets.DATACLOUD_LOGIN_URL }}
+          DATACLOUD_USERNAME: ${{ secrets.DATACLOUD_USERNAME }}
+          DATACLOUD_CLIENT_ID: ${{ secrets.DATACLOUD_CLIENT_ID }}
+          DATACLOUD_JWT_PRIVATE_KEY: ${{ secrets.DATACLOUD_JWT_PRIVATE_KEY }}
+        run: uv run pytest -m e2e tests/test_e2e_live_org.py -v -rs

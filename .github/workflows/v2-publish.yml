@@ -80,8 +80,31 @@ jobs:
           name: dist
           path: salesforce_datacloud_connector/dist/
 
-  publish:
+  # Runs tests/test_e2e_live_org.py against a real Data Cloud tenant using the
+  # exact wheel about to be published; publishing waits for it to pass.
+  integration-test:
     needs: build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: salesforce_datacloud_connector
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG_NAME }}
+      - uses: astral-sh/setup-uv@v7
+      - run: uv python install 3.11
+      - run: uv sync --python 3.11 --all-extras --dev --locked
+      - name: Run live-org test
+        env:
+          DATACLOUD_LOGIN_URL: ${{ secrets.DATACLOUD_LOGIN_URL }}
+          DATACLOUD_USERNAME: ${{ secrets.DATACLOUD_USERNAME }}
+          DATACLOUD_CLIENT_ID: ${{ secrets.DATACLOUD_CLIENT_ID }}
+          DATACLOUD_JWT_PRIVATE_KEY: ${{ secrets.DATACLOUD_JWT_PRIVATE_KEY }}
+        run: uv run pytest -m e2e tests/test_e2e_live_org.py -v -rs
+
+  publish:
+    needs: [build, integration-test]
     runs-on: ubuntu-latest
     environment: pypi-v2
     permissions:
