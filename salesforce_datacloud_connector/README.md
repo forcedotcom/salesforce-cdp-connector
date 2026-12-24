@@ -400,6 +400,10 @@ with conn.transaction():
 - The first statement after autocommit is turned off, or after `commit()` /
   `rollback()`, opens the transaction. Every cursor of the connection runs in
   it, one statement at a time, even across threads.
+- The isolation level is READ COMMITTED: each statement sees the data committed
+  before it started. Two statements in one transaction can see different data
+  if another session commits in between; there is no snapshot shared by the
+  whole transaction.
 - The connection stays read-only: DML/DDL is still rejected. Transaction
   control SQL (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, ...) is rejected with
   `ProgrammingError`; use the connection's methods instead.
@@ -407,11 +411,20 @@ with conn.transaction():
   (SQLSTATE `25P02`) until `rollback()`, and `commit()` rolls back and raises
   `OperationalError` (SQLSTATE `40000`).
 - A commit the server rejects raises `OperationalError`, for example SQLSTATE
-  `40001` for a conflict; rerun the whole transaction. A commit whose answer
-  never arrived raises SQLSTATE `08007` (outcome unknown) and is not retried.
+  `40001` for a conflict; rerun the whole transaction. When the commit's final
+  status cannot be obtained (no response, a response that cannot be decoded,
+  or a failed status poll while the commit is still running), it raises
+  SQLSTATE `08007` (outcome unknown). Such a commit is neither retried nor
+  rolled back, and the next statement starts a new session.
 - `close()` rolls back an open transaction.
-- Transactions run in a server session. After `commit()` or `rollback()`, the
-  next transaction reuses that session, or starts a new one if it is gone.
+- Transactions run in a server session, which outlives them. Statements after
+  `commit()` or `rollback()`, autocommit ones included, run in the same session,
+  so session state such as `SET` values is kept. A new transaction starts a new
+  session if the kept one is gone. Statements in a session run one at a time.
+- With autocommit on, a `SET` starts a session only on a connection that opts
+  in with `query_settings={"v3_session_support": "true"}`, which the server must
+  support. Without it, autocommit statements carry no session setting or token
+  until a transaction has run.
 - The server needs its transaction support enabled, and every query service
   instance must read the `x-hyperdb-session-token` request header. Without
   transaction support, the first statement fails with `OperationalError`

@@ -68,6 +68,10 @@ def _malformed_response(response: requests.Response, what: str, include_body: bo
     return OperationalError(message, response.status_code)
 
 
+def _commit_outcome_unknown(reason: str) -> OperationalError:
+    return OperationalError(f"Commit outcome unknown: {reason}", sqlstate="08007")
+
+
 def build_user_agent(caller_user_agent: Optional[str] = None) -> str:
     """
     Build the User-Agent header value.
@@ -100,15 +104,17 @@ class DataCloudQueryClient:
     Transactions follow the query service's session-token contract, all over
     ``POST /api/v3/query``:
 
-    * every request in a transaction sets the query setting ``v3_session_support=true``;
+    * ``BEGIN`` and every request that carries a session token set the query
+      setting ``v3_session_support=true``;
     * a ``BEGIN`` sent without a token starts a new session, and its final status
       carries ``sessionToken``;
     * later statements, ``COMMIT`` and ``ROLLBACK`` included, send the latest token
       in the ``x-hyperdb-session-token`` header of that request only. The token is
       never put in the request body, which the server rejects;
-    * each successful final status carries the token for the next request. The
-      session outlives the transaction, so the token a ``COMMIT`` or ``ROLLBACK``
-      returns can be sent with the next ``BEGIN`` to keep using the session.
+    * each successful final status carries the token for the next request, or
+      none when no session state remains. The session outlives the transaction,
+      so the token a ``COMMIT`` or ``ROLLBACK`` returns is sent with the next
+      statement, autocommit or not, to keep using the session.
 
     The server needs its transaction support enabled. Connection drives this
     through begin_transaction(), execute_query(..., session_token=...),
@@ -553,6 +559,18 @@ class DataCloudQueryClient:
         session_token: Optional[str] = None,
         session_support: bool = False,
     ) -> QueryResponse:
+        response = self._submit_query(sql, parameters, settings, session_token, session_support)
+        return self._query_response(response)
+
+    def _submit_query(
+        self,
+        sql: str,
+        parameters: Optional[Dict[str, Any]],
+        settings: Optional[Dict[str, str]],
+        session_token: Optional[str],
+        session_support: bool,
+    ) -> requests.Response:
+        """POST the statement and return the server's successful response, not yet decoded."""
         # v3 accepts only positional (qmark) parameters; rewrite any :name
         # placeholders and build the positional array in SQL order.
         sql, sql_params = self._bind_parameters(sql, parameters)
@@ -579,10 +597,12 @@ class DataCloudQueryClient:
             # fetch and cancel use the query id.
             extra_headers = {SESSION_TOKEN_HEADER: session_token}
 
-        response = self._make_request(
+        return self._make_request(
             "POST", self._base_url, json_data=request_body, accept=_ARROW_MEDIA_TYPE, extra_headers=extra_headers
         )
 
+    def _query_response(self, response: requests.Response) -> QueryResponse:
+        """Decode a successful response to the query POST: status header first, then the Arrow body."""
         # Parse status from x-hyperdb-status header (v3) first. The header carries
         # the queryId/rowCount/completionStatus the cursor relies on, and must be
         # read before the body: under the ADAPTIVE transfer mode this client always
@@ -762,19 +782,26 @@ class DataCloudQueryClient:
         """Run COMMIT in the transaction; return the session token its final status carries, if any.
 
         Not retried: a second COMMIT could not tell whether the first one landed.
-        When no response arrives, it has no status, or the status poll gives
-        up, the outcome is unknown. That is raised as OperationalError with
-        SQLSTATE 08007 (transaction resolution unknown) so it can be told apart
-        from a commit the server refused.
+        An error response to the COMMIT request is the server refusing the
+        commit, and is raised as is. Any other failure means the outcome is
+        unknown: no response arrived, the response could not be decoded, or the
+        status of a COMMIT still running could not be retrieved or decoded
+        (including a poll that gives up). That is raised as OperationalError
+        with SQLSTATE 08007 (transaction resolution unknown), so it can be told
+        apart from a commit the server refused. A failure while polling is
+        always unknown, even with an error status from the server, since the
+        client cannot tell the commit's own error from a failed status lookup.
         """
         try:
-            return self._run_transaction_control("COMMIT", session_token=session_token).session_token
+            response = self._submit_query("COMMIT", None, None, session_token, False)
         except OperationalError as error:
-            if error.http_status is None:
-                raise OperationalError(
-                    "Commit outcome unknown: the commit's final status was not received", sqlstate="08007"
-                ) from error
-            raise
+            if error.http_status is not None:
+                raise
+            raise _commit_outcome_unknown("no response to the commit arrived") from error
+        try:
+            return self._final_status(response).session_token
+        except Error as error:
+            raise _commit_outcome_unknown("the commit's final status could not be retrieved or decoded") from error
 
     def rollback_transaction(self, session_token: str) -> Optional[str]:
         """Run ROLLBACK in the transaction; return the session token its final status carries, if any."""
@@ -790,8 +817,11 @@ class DataCloudQueryClient:
         Waiting for completion means nothing else is sent on the transaction
         until the command is done.
         """
-        response = self._execute_query(sql, None, None, session_token=session_token, session_support=session_support)
-        status = response.status
+        return self._final_status(self._submit_query(sql, None, None, session_token, session_support))
+
+    def _final_status(self, response: requests.Response) -> QueryStatus:
+        """Decode the response to a transaction-control POST, polling until the command completes."""
+        status = self._query_response(response).status
         if not status.is_complete():
             status = self.poll_until_complete(status.query_id)
         return status
