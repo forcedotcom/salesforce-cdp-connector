@@ -32,8 +32,9 @@ class QueryStatus:
         expiration_time: When the query results expire (if applicable)
         session_token: Session token, returned when the request opted in with
             v3_session_support. The next request in the session sends it in the
-            x-hyperdb-session-token header. It is still returned after COMMIT
-            or ROLLBACK, because the session outlives the transaction.
+            x-hyperdb-session-token header. A COMMIT or ROLLBACK returns one
+            only if the session outlives the transaction; a status without one
+            means the session has ended.
     """
 
     query_id: str

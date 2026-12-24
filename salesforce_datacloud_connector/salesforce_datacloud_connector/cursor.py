@@ -277,7 +277,14 @@ class Cursor:
         # before any rows are fetched, so the connection keeps the session token
         # it carries even if fetching the rows then fails.
         extra = {} if session_token is None else {"session_token": session_token}
-        response = self._client.execute_query(operation, parameters, settings=settings, **extra)
+        try:
+            response = self._client.execute_query(operation, parameters, settings=settings, **extra)
+        except Error as error:
+            # The statement completed but its inline rows could not be decoded.
+            status = getattr(error, "_completed_status", None)
+            if status is not None:
+                completed(status)
+            raise
         if response.status is None:
             raise OperationalError("Query response did not include a query status")
 

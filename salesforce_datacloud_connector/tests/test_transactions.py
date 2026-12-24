@@ -3,9 +3,11 @@
 BEGIN/COMMIT/ROLLBACK run as statements on POST /api/v3/query with the query
 setting v3_session_support=true. Each final status carries "sessionToken" for
 the next request, which sends it in the x-hyperdb-session-token header (never
-in the body). The session outlives the transaction: the token a COMMIT or
-ROLLBACK returns is sent with the next statement, autocommit or not, and with
-the next BEGIN.
+in the body). The server decides whether the session outlives the
+transaction: a token a COMMIT or ROLLBACK returns is sent with the next
+statement, autocommit or not, and with the next BEGIN; without one, the next
+statement runs without a session. A failed statement keeps the session, with
+the token its status carried, else the current one.
 """
 
 import base64
@@ -71,11 +73,17 @@ def _add_ok(token=None, *, rows=False, **fields):
     responses.add(responses.POST, QUERY_URL, body=body, headers=headers, status=200)
 
 
-def _add_failure(sqlstate, message="failed", http_status=400):
-    """Queue a failed response to the next POST /api/v3/query."""
+def _failure_headers(sqlstate, message="failed", token=None):
     status = {"queryId": None, "completionStatus": "ERROR", "chunkCount": 0, "rowCount": 0}
     status["error"] = {"error": sqlstate, "message": message}
-    headers = {"x-hyperdb-status": json.dumps(status)}
+    if token is not None:
+        status["sessionToken"] = token
+    return {"x-hyperdb-status": json.dumps(status)}
+
+
+def _add_failure(sqlstate, message="failed", http_status=400, token=None):
+    """Queue a failed response to the next POST /api/v3/query; token: the sessionToken of its status."""
+    headers = _failure_headers(sqlstate, message, token)
     responses.add(responses.POST, QUERY_URL, body="", headers=headers, status=http_status)
 
 
@@ -405,6 +413,61 @@ def test_a_failed_begin_in_the_kept_session_starts_a_new_session():
     assert _sent()[3:] == [("BEGIN", "s2", "true"), ("BEGIN", None, "true"), ("SELECT 2", "t1", "true")]
 
 
+@pytest.mark.parametrize(
+    "failure, next_token",
+    [
+        ("network", "s2"),  # no status: keep sending the session's token
+        ("server", "s2"),  # a status without a token: keep the current one
+        ("server with token", "s3"),  # a status with a token: use it, even though BEGIN failed
+    ],
+)
+@responses.activate
+def test_a_failed_begin_in_the_kept_session_keeps_the_session_unless_it_is_gone(failure, next_token):
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_ok("s2")  # COMMIT
+    if failure == "network":
+        responses.add(responses.POST, QUERY_URL, body=requests.ConnectionError("connection reset"))
+    else:
+        _add_failure("XX000", "internal error", http_status=500, token="s3" if failure.endswith("token") else None)
+    _add_ok("s4")  # BEGIN, on the next statement
+    _add_ok("s4")
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+    cur.execute("SELECT 1")
+    conn.commit()
+
+    with pytest.raises(DatabaseError):
+        cur.execute("SELECT 2")
+    cur.execute("SELECT 3")
+
+    assert _sent()[3:] == [("BEGIN", "s2", "true"), ("BEGIN", next_token, "true"), ("SELECT 3", "s4", "true")]
+
+
+@responses.activate
+def test_a_cancelled_begin_keeps_the_session_an_autocommit_statement_started():
+    _add_ok("s1")  # SET
+    _add_failure("57014", "canceling statement due to user request")  # BEGIN with s1
+    _add_ok("s2")  # BEGIN with s1 again, on the next statement
+    _add_ok("s2", rows=True)
+    conn = _connect(query_settings={"v3_session_support": "true"})
+    cur = conn.cursor()
+    cur.execute("SET timezone = 'Europe/Berlin'")
+    conn.autocommit = False
+
+    with pytest.raises(DatabaseError) as err:
+        cur.execute("SHOW timezone")
+    assert err.value.sqlstate == "57014"
+    cur.execute("SHOW timezone")
+
+    assert _sent() == [
+        ("SET timezone = 'Europe/Berlin'", None, "true"),
+        ("BEGIN", "s1", "true"),
+        ("BEGIN", "s1", "true"),
+        ("SHOW timezone", "s2", "true"),
+    ]
+
+
 @responses.activate
 def test_a_kept_session_is_tried_once():
     _add_ok("s1")
@@ -565,6 +628,41 @@ def test_a_failed_autocommit_statement_keeps_the_session():
     assert [token for _, token, _ in _sent()] == [None, "s1", "s1"]
 
 
+@pytest.mark.parametrize(
+    "error_token, next_token",
+    [("s2", "s2"), ("s 2", "s1"), (5, "s1")],  # a malformed token is left out: the current one stays
+)
+@responses.activate
+def test_a_failed_autocommit_statement_continues_with_the_token_its_status_carried(error_token, next_token):
+    _add_ok("s1")  # SET
+    _add_failure("22012", "division by zero", token=error_token)
+    _add_ok(next_token, rows=True)
+    conn = _connect(query_settings={"v3_session_support": "true"})
+    cur = conn.cursor()
+
+    cur.execute("SET timezone = 'Europe/Berlin'")
+    with pytest.raises(DataError) as err:
+        cur.execute("SELECT 1/0")
+    assert err.value.session_token == (next_token if next_token != "s1" else None)
+    cur.execute("SHOW timezone")
+
+    assert [token for _, token, _ in _sent()] == [None, "s1", next_token]
+
+
+@responses.activate
+def test_a_failed_statement_sent_without_a_session_keeps_the_session_its_status_started():
+    _add_failure("22023", "invalid time zone", token="s1")  # SET
+    _add_ok("s1", rows=True)
+    conn = _connect(query_settings={"v3_session_support": "true"})
+    cur = conn.cursor()
+
+    with pytest.raises(DataError):
+        cur.execute("SET timezone = 'Nowhere'")
+    cur.execute("SHOW timezone")
+
+    assert [token for _, token, _ in _sent()] == [None, "s1"]
+
+
 @responses.activate
 def test_an_autocommit_statement_whose_session_is_gone_drops_the_token():
     _add_ok("s1")  # SET
@@ -582,11 +680,12 @@ def test_an_autocommit_statement_whose_session_is_gone_drops_the_token():
     assert [token for _, token, _ in _sent()] == [None, "s1", None]
 
 
+@pytest.mark.parametrize("end", ["commit", "rollback"])
 @responses.activate
-def test_a_commit_that_ends_the_session_leaves_later_statements_without_one():
+def test_a_commit_or_rollback_that_ends_the_session_leaves_later_statements_without_one(end):
     _add_ok("s1")  # BEGIN
     _add_ok("s1")
-    _add_ok()  # COMMIT: the session ended with the transaction
+    _add_ok()  # COMMIT / ROLLBACK: the session ended with the transaction
     _add_ok(rows=True)  # autocommit
     _add_ok("s2")  # BEGIN
     _add_ok("s2")
@@ -594,14 +693,14 @@ def test_a_commit_that_ends_the_session_leaves_later_statements_without_one():
     cur = conn.cursor()
 
     cur.execute("SELECT 1")
-    conn.commit()
+    getattr(conn, end)()
     conn.autocommit = True
     cur.execute("SELECT 2")
     conn.autocommit = False
     cur.execute("SELECT 3")
 
     assert _sent()[2:] == [
-        ("COMMIT", "s1", "true"),
+        (end.upper(), "s1", "true"),
         ("SELECT 2", None, None),
         ("BEGIN", None, "true"),
         ("SELECT 3", "s2", "true"),
@@ -758,6 +857,30 @@ def test_commit_conflict_raises_rolls_back_and_releases_the_transaction():
 
 
 @responses.activate
+def test_a_refused_commit_rolls_back_with_the_token_its_status_carried():
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_failure("40001", "could not serialize access", http_status=409, token="s2")
+    _add_ok("s3")  # ROLLBACK
+    _add_ok("s4")  # BEGIN in the session the ROLLBACK left
+    _add_ok("s4")
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+    cur.execute("SELECT 1")
+
+    with pytest.raises(OperationalError):
+        conn.commit()
+    cur.execute("SELECT 2")
+
+    assert _sent()[2:] == [
+        ("COMMIT", "s1", "true"),
+        ("ROLLBACK", "s2", "true"),
+        ("BEGIN", "s3", "true"),
+        ("SELECT 2", "s4", "true"),
+    ]
+
+
+@responses.activate
 def test_commit_without_a_response_is_unknown_and_not_retried_or_rolled_back():
     _add_ok("s1")
     _add_ok("s1")
@@ -771,6 +894,44 @@ def test_commit_without_a_response_is_unknown_and_not_retried_or_rolled_back():
     assert err.value.sqlstate == "08007"
     assert "outcome unknown" in str(err.value)
     assert _sql_sent() == ["BEGIN", "SELECT 1", "COMMIT"]
+
+
+@pytest.mark.parametrize("http_status", [500, 502, 503, 504])
+@responses.activate
+def test_commit_answered_without_a_query_status_is_unknown_and_not_rolled_back(http_status):
+    _add_ok("s1")
+    _add_ok("s1")
+    responses.add(  # COMMIT, answered by a gateway rather than the query service
+        responses.POST, QUERY_URL, body="<html>Bad Gateway</html>", content_type="text/html", status=http_status
+    )
+    _add_ok("t1")
+    _add_ok("t1")
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+    cur.execute("SELECT 1")
+
+    with pytest.raises(OperationalError) as err:
+        conn.commit()
+    assert err.value.sqlstate == "08007"
+    cur.execute("SELECT 2")
+
+    assert _sent()[2:] == [("COMMIT", "s1", "true"), ("BEGIN", None, "true"), ("SELECT 2", "t1", "true")]
+
+
+@responses.activate
+def test_a_server_error_the_commit_status_reports_is_raised_and_rolled_back():
+    _add_ok("s1")
+    _add_ok("s1")
+    _add_failure("XX000", "internal error", http_status=500)  # COMMIT
+    _add_ok()  # ROLLBACK
+    conn = _connect(autocommit=False)
+    conn.cursor().execute("SELECT 1")
+
+    with pytest.raises(DatabaseError) as err:
+        conn.commit()
+
+    assert err.value.sqlstate == "XX000"
+    assert _sent()[-2:] == [("COMMIT", "s1", "true"), ("ROLLBACK", "s1", "true")]
 
 
 @pytest.mark.parametrize(
@@ -866,6 +1027,52 @@ def test_a_failed_row_fetch_keeps_the_token_of_the_completed_status_for_rollback
 
     with pytest.raises(DatabaseError):
         cur.execute("SELECT n FROM t")
+    conn.rollback()
+
+    assert _sent()[-1] == ("ROLLBACK", "s2", "true")
+
+
+@pytest.mark.parametrize("autocommit", [False, True])
+@responses.activate
+def test_an_undecodable_inline_result_keeps_the_token_of_its_completed_status(autocommit):
+    _add_ok("s1")  # BEGIN, or the SET that starts the session
+    status = _status("s2", completionStatus="RESULTS_PRODUCED", rowCount=1, chunkCount=1)
+    headers = {"x-hyperdb-status": json.dumps(status)}
+    responses.add(responses.POST, QUERY_URL, body=b"not an arrow stream", headers=headers, status=200)
+    _add_ok("s3", rows=True)  # ROLLBACK, or the next autocommit statement
+    if autocommit:
+        conn = _connect(query_settings={"v3_session_support": "true"})
+        conn.cursor().execute("SET timezone = 'Europe/Berlin'")
+    else:
+        conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    with pytest.raises(OperationalError):
+        cur.execute("SELECT n FROM t")
+    if autocommit:
+        cur.execute("SHOW timezone")
+    else:
+        conn.rollback()
+
+    assert _sent()[-1] == ("SHOW timezone" if autocommit else "ROLLBACK", "s2", "true")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@responses.activate
+def test_a_failed_statement_in_a_transaction_hands_the_token_its_status_carried_to_the_rollback(asynchronous):
+    _add_ok("s1")  # BEGIN
+    if asynchronous:
+        _add_ok("s1", queryId="q2", completionStatus="RUNNING", progress=0.0)
+        headers = _failure_headers("22012", "division by zero", token="s2")
+        responses.add(responses.GET, f"{QUERY_URL}/q2", body="", headers=headers, status=400)
+    else:
+        _add_failure("22012", "division by zero", token="s2")
+    _add_ok("s3")  # ROLLBACK
+    conn = _connect(autocommit=False)
+    cur = conn.cursor()
+
+    with pytest.raises(DataError):
+        cur.execute("SELECT 1/0")
     conn.rollback()
 
     assert _sent()[-1] == ("ROLLBACK", "s2", "true")

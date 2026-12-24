@@ -412,8 +412,10 @@ with conn.transaction():
   `OperationalError` (SQLSTATE `40000`).
 - A commit the server rejects raises `OperationalError`, for example SQLSTATE
   `40001` for a conflict; rerun the whole transaction. When the commit's final
-  status cannot be obtained (no response, a response that cannot be decoded,
-  or a failed status poll while the commit is still running), it raises
+  status cannot be obtained (no response, an error response without the
+  server's query status, such as a gateway's 502, 503 or 504, a response that
+  cannot be decoded, or a failed status poll while the commit is still
+  running), it raises
   SQLSTATE `08007` (outcome unknown). Such a commit is neither retried nor
   rolled back, and the next statement starts a new session.
 - `close()` rolls back an open transaction.
@@ -421,7 +423,9 @@ with conn.transaction():
   session outlives them. If the final status of `commit()` or `rollback()`
   carries a session token, later statements, autocommit ones included, run in
   that session, so session state such as `SET` values is kept; otherwise the
-  session ends with the transaction. Statements in a session run one at a time.
+  session ends with the transaction. A failed statement does not end the
+  session: the next statement sends the token the failed statement's status
+  carried, or the current one. Statements in a session run one at a time.
 - Sessions can disappear, for example when they expire. A new transaction then
   starts a new session; any other statement raises the server's error
   (SQLSTATE `08003`), and the next statement runs without a session.

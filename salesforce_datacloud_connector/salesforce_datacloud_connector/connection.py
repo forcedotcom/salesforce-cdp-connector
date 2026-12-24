@@ -167,10 +167,14 @@ class Connection:
         session outlives it: if the final status of commit() or rollback()
         carries a session token, later statements, autocommit ones included,
         run in that session, so session state such as SET values is kept;
-        otherwise the session ends with the transaction. Sessions can disappear,
-        for example when they expire: BEGIN then starts a new one, and any other
-        statement raises (SQLSTATE 08003) and the next one runs without a
-        session. Statements in a session run one at a time, even across threads.
+        otherwise the session ends with the transaction. A failed statement
+        does not end the session: the next request sends the token the failed
+        statement's status carried, or the current one if it carried none or
+        there was no status (for example a network error). Sessions can
+        disappear, for example when they expire: BEGIN then starts a new one,
+        and any other statement raises (SQLSTATE 08003) and the next one runs
+        without a session. Statements in a session run one at a time, even
+        across threads.
 
         Raises (on assignment):
             ProgrammingError: Changing the value while a transaction is open or
@@ -211,6 +215,11 @@ class Connection:
         (SQLSTATE 08003), the token is dropped and the error raised, so the next
         statement runs without a session.
 
+        A statement that fails keeps the session: the error's session_token,
+        from the failed statement's status, replaces the token if the status
+        carried one; otherwise (no status, as after a network error, or a status
+        without a token) the current token stays.
+
         With autocommit off, the first statement opens the transaction, and
         every final status must carry a token. Any exception marks the
         transaction failed but keeps the token, because the driver cannot tell
@@ -225,15 +234,22 @@ class Connection:
         with self._txn_lock:
             no_session = self._autocommit and self._session_token is None
         if no_session:
-            return statement(None, self._adopt_session)
+            try:
+                return statement(None, self._adopt_session)
+            except Error as error:
+                self._adopt_session_token(error.session_token)
+                raise
         with self._statement_lock:
             with self._txn_lock:
                 autocommit, token = self._autocommit, self._session_token
             if autocommit:
                 try:
-                    return statement(token, lambda status: self._continue_session(token, status))
+                    return statement(token, lambda status: self._continue_session(token, status.session_token))
                 except Error as error:
-                    if error.sqlstate == "08003":
+                    if error.session_token is not None:
+                        # The statement failed, but the session goes on with this token.
+                        self._continue_session(token, error.session_token)
+                    elif error.sqlstate == "08003":
                         # The session is gone (expired, or its server restarted), and
                         # its state with it: forget the token, so the next statement
                         # runs without one instead of failing the same way.
@@ -244,27 +260,34 @@ class Connection:
                 token = self._session_token
             try:
                 return statement(token, self._continue_transaction)
-            except BaseException:
+            except BaseException as error:
                 txn.failed = True
+                if isinstance(error, Error) and error.session_token is not None:
+                    # ROLLBACK goes with the token the failed statement's status carried.
+                    self._set_session_token(error.session_token)
                 raise
 
     def _adopt_session(self, status: QueryStatus) -> None:
-        """Keep the token of a session started by a statement sent without one.
+        """Keep the token of a session started by a statement sent without one."""
+        self._adopt_session_token(status.session_token)
 
-        Such statements run side by side, so a session another statement
-        started meanwhile, or a transaction, is never replaced.
+    def _adopt_session_token(self, token: Optional[str]) -> None:
+        """Keep token if the connection has no session.
+
+        Statements sent without a token run side by side, so a session another
+        statement started meanwhile, or a transaction, is never replaced.
         """
         with self._txn_lock:
             if self._session_token is None:
-                self._session_token = status.session_token
+                self._session_token = token
 
-    def _continue_session(self, sent_token: Optional[str], status: QueryStatus) -> None:
-        """Keep the token an autocommit statement's final status carries. Called under _statement_lock."""
+    def _continue_session(self, sent_token: Optional[str], token: Optional[str]) -> None:
+        """Keep the token an autocommit statement's status carries. Called under _statement_lock."""
         if sent_token is None:
             # The session ended before this statement was sent.
-            self._adopt_session(status)
+            self._adopt_session_token(token)
         else:
-            self._set_session_token(status.session_token)
+            self._set_session_token(token)
 
     def _continue_transaction(self, status: QueryStatus) -> None:
         """Keep the token of a statement in the transaction. Called under _statement_lock."""
@@ -312,18 +335,25 @@ class Connection:
     def _begin(self) -> None:
         """Run BEGIN in the connection's session, if it has one, and keep the token it returns.
 
-        Called under both locks. The kept token is used once: if that BEGIN
-        fails, for example because the session expired, a BEGIN without a token
-        starts a new session.
+        Called under both locks. If the server reports the kept session gone
+        (SQLSTATE 08003), a BEGIN without a token starts a new session. Any
+        other failure is raised and keeps the session: the next BEGIN sends the
+        token the failed BEGIN's status carried, or the kept one.
         """
         token, self._session_token = self._session_token, None
         if token is not None:
             try:
                 self._session_token = self._client.begin_transaction(token)
                 return
-            except Error:
-                pass
-        self._session_token = self._client.begin_transaction()
+            except Error as error:
+                if error.session_token is not None or error.sqlstate != "08003":
+                    self._session_token = error.session_token or token
+                    raise
+        try:
+            self._session_token = self._client.begin_transaction()
+        except Error as error:
+            self._session_token = error.session_token
+            raise
 
     def _take_transaction(self) -> Optional[_Transaction]:
         """Detach the open transaction, so the next statement starts a new one."""
@@ -336,7 +366,8 @@ class Connection:
 
         Called under _statement_lock, after _take_session_token(). Keeps the token
         the ROLLBACK returns; after a failed ROLLBACK the next statement starts a
-        new session.
+        new session, even if the error carried a token: the transaction may still
+        be open in the old one, and later statements would run in it.
         """
         try:
             self._set_session_token(self._client.rollback_transaction(_required(session_token)))
@@ -416,9 +447,10 @@ class Connection:
             except Error as error:
                 if error.sqlstate != "08007":
                     # The commit was refused, which can leave a failed block that
-                    # still needs ROLLBACK. Not after 08007: the outcome is unknown,
-                    # and a rollback must not be mistaken for the answer.
-                    self._rollback_quietly(token)
+                    # still needs ROLLBACK, sent with the token the refusal carried,
+                    # if any. Not after 08007: the outcome is unknown, and a
+                    # rollback must not be mistaken for the answer.
+                    self._rollback_quietly(error.session_token or token)
                 raise
 
     def rollback(self):

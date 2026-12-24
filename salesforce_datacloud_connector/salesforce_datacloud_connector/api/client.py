@@ -24,7 +24,7 @@ import requests
 
 from ..exceptions import Error, OperationalError, ProgrammingError, map_http_error_to_exception
 from ..http_options import HttpOptions
-from .models import QueryResponse, QueryStatus
+from .models import _SESSION_TOKEN, QueryResponse, QueryStatus
 from .param_encoding import encode_parameter
 from .sql_params import pick_name, rewrite_named_parameters
 
@@ -348,6 +348,10 @@ class DataCloudQueryClient:
         A response without a usable header gets the generic SQLSTATE HY000 and
         the HTTP status line as its message; the HTTP status still selects the
         exception class.
+
+        A session token in the header is set on the exception's session_token
+        attribute: the session goes on with it even though the statement
+        failed. A malformed one is left out, so the current token is kept.
         """
         header_error = self._error_from_status_header(response)
         if header_error:
@@ -376,9 +380,18 @@ class DataCloudQueryClient:
         if trace_id and trace_id not in message:
             message += f"\nTRACE-ID: {trace_id}"
 
-        raise map_http_error_to_exception(
-            response.status_code, message, sqlstate=sqlstate, details=details, trace_id=trace_id
+        error = map_http_error_to_exception(
+            response.status_code,
+            message,
+            sqlstate=sqlstate,
+            details=details,
+            trace_id=trace_id,
+            session_token=self._session_token_from_status_header(response),
         )
+        # commit_transaction() tells a commit the server refused from a response
+        # that carries no query status, such as a gateway's 502/503/504.
+        error._reported_in_status = header_error is not None
+        raise error
 
     @staticmethod
     def _status_header(response: requests.Response) -> Optional[Dict[str, Any]]:
@@ -398,6 +411,13 @@ class DataCloudQueryClient:
         status = cls._status_header(response)
         error = status.get("error") if status else None
         return error if isinstance(error, dict) else None
+
+    @classmethod
+    def _session_token_from_status_header(cls, response: requests.Response) -> Optional[str]:
+        """Return the sessionToken of the x-hyperdb-status header, or None if absent or not header-safe."""
+        status = cls._status_header(response)
+        token = status.get("sessionToken") if status else None
+        return token if isinstance(token, str) and _SESSION_TOKEN.fullmatch(token) else None
 
     @classmethod
     def _query_id_from_status_header(cls, response: requests.Response) -> Optional[str]:
@@ -619,6 +639,7 @@ class DataCloudQueryClient:
             status_data = json.loads(status_header)
         except ValueError as e:
             raise _malformed_response(response, "x-hyperdb-status header is not valid JSON", include_body=False) from e
+        status = self._status_from_dict(status_data, response)
 
         # Parse response body. A zero-length Arrow body means Hyper hasn't produced
         # any rows yet (still running) rather than a malformed response -- unlike an
@@ -627,9 +648,16 @@ class DataCloudQueryClient:
         if not response.content:
             query_response = QueryResponse(data=[], metadata=[], returned_rows=0)
         else:
-            query_response = self._arrow_from_response(response)
+            try:
+                query_response = self._arrow_from_response(response)
+            except Error as error:
+                if status.is_complete():
+                    # The statement completed even though its rows cannot be read:
+                    # the cursor still records this status (and its session token).
+                    error._completed_status = status
+                raise
 
-        query_response.status = self._status_from_dict(status_data, response)
+        query_response.status = status
 
         return query_response
 
@@ -784,9 +812,11 @@ class DataCloudQueryClient:
         """Run COMMIT in the transaction; return the session token its final status carries, if any.
 
         Not retried: a second COMMIT could not tell whether the first one landed.
-        An error response to the COMMIT request is the server refusing the
-        commit, and is raised as is. Any other failure means the outcome is
-        unknown: no response arrived, the response could not be decoded, or the
+        An error response whose status header reports the error is the server
+        refusing the commit, and is raised as is. Any other failure means the
+        outcome is unknown: no response arrived, an error response carried no
+        query status (for example a gateway's 502, 503 or 504), the response
+        could not be decoded, or the
         status of a COMMIT still running could not be retrieved or decoded
         (including a poll that gives up). That is raised as OperationalError
         with SQLSTATE 08007 (transaction resolution unknown), so it can be told
@@ -796,10 +826,16 @@ class DataCloudQueryClient:
         """
         try:
             response = self._submit_query("COMMIT", None, None, session_token, False)
-        except OperationalError as error:
-            if error.http_status is not None:
+        except Error as error:
+            if error.http_status is None:
+                if isinstance(error, OperationalError):
+                    raise _commit_outcome_unknown("no response to the commit arrived") from error
                 raise
-            raise _commit_outcome_unknown("no response to the commit arrived") from error
+            if not getattr(error, "_reported_in_status", False):
+                raise _commit_outcome_unknown(
+                    f"the response to the commit (HTTP {error.http_status}) carried no query status"
+                ) from error
+            raise
         try:
             return self._final_status(response).session_token
         except Error as error:

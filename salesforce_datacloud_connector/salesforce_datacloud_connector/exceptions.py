@@ -33,6 +33,7 @@ class Error(Exception):
         sqlstate: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
         trace_id: Optional[str] = None,
+        session_token: Optional[str] = None,
     ):
         """
         Initialize the error.
@@ -46,6 +47,8 @@ class Error(Exception):
                 position, errorSource, ...)
             trace_id: Optional server trace id from the response headers, for
                 correlating a failure with server-side logs
+            session_token: Optional session token the failed statement's status
+                carried; the next request in the session sends it
         """
         super().__init__(message)
         self.message = message
@@ -53,6 +56,7 @@ class Error(Exception):
         self.sqlstate = sqlstate
         self.details = details
         self.trace_id = trace_id
+        self.session_token = session_token
 
 
 class InterfaceError(Error):
@@ -182,6 +186,7 @@ def map_http_error_to_exception(
     sqlstate: Optional[str] = None,
     details: Optional[Dict[str, Any]] = None,
     trace_id: Optional[str] = None,
+    session_token: Optional[str] = None,
 ) -> Error:
     """
     Map an API error to the appropriate DB-API 2.0 exception type.
@@ -198,6 +203,7 @@ def map_http_error_to_exception(
         sqlstate: Optional SQLSTATE reported by the server
         details: Optional server-side error details
         trace_id: Optional server trace id from the response headers
+        session_token: Optional session token from the failed statement's status
 
     Returns:
         Appropriate exception instance
@@ -207,7 +213,9 @@ def map_http_error_to_exception(
     exception_class = _SQLSTATE_CLASS_TO_EXCEPTION.get(sqlstate[:2]) if sqlstate else None
     if exception_class is None:
         exception_class = _http_status_to_exception_class(status_code)
-    return exception_class(error_message, status_code, sqlstate=sqlstate, details=details, trace_id=trace_id)
+    return exception_class(
+        error_message, status_code, sqlstate=sqlstate, details=details, trace_id=trace_id, session_token=session_token
+    )
 
 
 def _http_status_to_exception_class(status_code: int):
