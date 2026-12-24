@@ -119,6 +119,28 @@ with sfdc.connect(...) as conn:
         print(f"Total accounts: {count}")
 ```
 
+## Local endpoints
+
+`connect(auth_type="none", ...)` talks to a `/v3/query` endpoint you run yourself (for example a local
+Hyper or Query Service) that trusts request context headers instead of a bearer token.
+The connector does not decide which headers a deployment needs; you pass them:
+
+```python
+conn = sfdc.connect(
+    auth_type="none",
+    tenant_endpoint="http://localhost:8080",
+    headers={"ctx-tenant-id": "a360/<env>/<uuid>", "ctx-user-id": "tester"},
+)
+```
+
+- `headers` is a mapping sent with every request, or a callable returning a mapping that
+  is invoked for every request. Use the callable for values that change per query, backed
+  by a `contextvars.ContextVar` that your request middleware sets, to propagate the acting
+  user or trace ids. Errors raised by the callable surface as `InterfaceError`.
+- They override the connector's defaults. `Accept` and `Content-Type` cannot be overridden.
+- These headers assert identity, so only point the client at an endpoint you control.
+  A warning is issued for a non-loopback `http://` URL.
+
 ## Authentication
 
 The connector ships five auth flows, all driven through `sfdc.connect(...)`
