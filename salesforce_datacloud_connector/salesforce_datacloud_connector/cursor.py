@@ -507,7 +507,7 @@ class Cursor:
             import pandas as pd
         except ImportError as e:
             raise ImportError(
-                "pandas is required for fetch_df(). Install with: pip install salesforce-datacloud[pandas]"
+                'pandas is required for fetch_df(). Install with: pip install --pre "salesforce-datacloud-connector[pandas]"'
             ) from e
 
         # Fetch all rows
