@@ -7,78 +7,147 @@ and implements DB-API 2.0 type objects.
 
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Any, Optional
+from typing import Any, Dict, Iterable, Optional
 
 from dateutil import parser as dateutil_parser
 
 
-# DB-API 2.0 Type Objects
-# These are used to describe column types in cursor.description
-class DBAPITypeObject:
-    """Base class for DB-API 2.0 type objects."""
+# Type OIDs. cursor.description reports a column's type as the numeric id that
+# Hyper's pg_typeof() returns for it, as psycopg does for PostgreSQL. Hyper uses
+# PostgreSQL's ids for the types they share, so code written against psycopg
+# sees the same numbers. Two ids are Hyper's own: char(1) is 18 (PostgreSQL
+# reports char(1) as bpchar, 1042), and geography is 5003, which PostgreSQL
+# does not have.
+BOOL_OID = 16
+BYTEA_OID = 17
+CHAR1_OID = 18
+INT8_OID = 20
+INT2_OID = 21
+INT4_OID = 23
+TEXT_OID = 25
+OID_OID = 26
+JSON_OID = 114
+FLOAT4_OID = 700
+FLOAT8_OID = 701
+BPCHAR_OID = 1042
+VARCHAR_OID = 1043
+DATE_OID = 1082
+TIME_OID = 1083
+TIMESTAMP_OID = 1114
+TIMESTAMPTZ_OID = 1184
+INTERVAL_OID = 1186
+NUMERIC_OID = 1700
+GEOGRAPHY_OID = 5003
 
-    def __init__(self, *values):
-        self.values = frozenset(values)
+# Element type id -> id of the array of that type, from Hyper's pg_type.typarray.
+_ARRAY_OIDS = {
+    BOOL_OID: 1000,
+    BYTEA_OID: 1001,
+    CHAR1_OID: 1002,
+    INT8_OID: 1016,
+    INT2_OID: 1005,
+    INT4_OID: 1007,
+    TEXT_OID: 1009,
+    OID_OID: 1028,
+    JSON_OID: 199,
+    FLOAT4_OID: 1021,
+    FLOAT8_OID: 1022,
+    BPCHAR_OID: 1014,
+    VARCHAR_OID: 1015,
+    DATE_OID: 1182,
+    TIME_OID: 1183,
+    TIMESTAMP_OID: 1115,
+    TIMESTAMPTZ_OID: 1185,
+    INTERVAL_OID: 1187,
+    NUMERIC_OID: 1231,
+    GEOGRAPHY_OID: 5004,
+}
+
+
+def array_type_oid(element_oid: int) -> Optional[int]:
+    """Return the type id of an array of element_oid, or None if Hyper has no such array type."""
+    return _ARRAY_OIDS.get(element_oid)
+
+
+# DB-API 2.0 Type Objects
+class DBAPITypeObject:
+    """
+    A DB-API 2.0 type object: a named group of type ids.
+
+    It compares equal to the type_code of every column whose type is in the
+    group, so ``cursor.description[i][1] == NUMBER`` is true for every numeric
+    column while each type keeps its own id.
+    """
+
+    def __init__(self, name: str, oids: Iterable[int]):
+        self.name = name
+        self.values = frozenset(oids)
 
     def __eq__(self, other):
         if isinstance(other, DBAPITypeObject):
             return self.values == other.values
-        return other in self.values
-
-    def __ne__(self, other):
-        return not self.__eq__(other)
+        if isinstance(other, int):
+            return other in self.values
+        return NotImplemented
 
     def __hash__(self):
         return hash(self.values)
 
     def __repr__(self):
-        return f"{self.__class__.__name__}({', '.join(repr(v) for v in self.values)})"
+        return f"{self.__class__.__name__}({self.name!r}, {tuple(sorted(self.values))!r})"
 
 
-# DB-API 2.0 mandated type objects
-STRING = DBAPITypeObject("VARCHAR", "CHAR", "TEXT", "STRING", "CLOB")
-BINARY = DBAPITypeObject("BINARY", "VARBINARY", "BLOB")
-NUMBER = DBAPITypeObject("NUMERIC", "DECIMAL", "INTEGER", "SMALLINT", "BIGINT", "FLOAT", "DOUBLE")
-DATETIME = DBAPITypeObject("TIMESTAMP", "TIMESTAMPTZ", "DATE", "TIME", "DATETIME")
-ROWID = DBAPITypeObject("ROWID")
+# DB-API 2.0 mandated type objects. The groups follow psycopg's, so bool, json,
+# geography and arrays are in none of them, oid is ROWID and interval is
+# DATETIME. STRING also holds 18 because Hyper reports char(1) with that id.
+STRING = DBAPITypeObject("STRING", (TEXT_OID, VARCHAR_OID, BPCHAR_OID, CHAR1_OID))
+BINARY = DBAPITypeObject("BINARY", (BYTEA_OID,))
+NUMBER = DBAPITypeObject("NUMBER", (INT2_OID, INT4_OID, INT8_OID, FLOAT4_OID, FLOAT8_OID, NUMERIC_OID))
+DATETIME = DBAPITypeObject("DATETIME", (DATE_OID, TIME_OID, TIMESTAMP_OID, TIMESTAMPTZ_OID, INTERVAL_OID))
+ROWID = DBAPITypeObject("ROWID", (OID_OID,))
 
 
-# Data Cloud type name to DB-API 2.0 type object mapping. The capitalized
-# keys are the PG metadata catalog's vocabulary (_metadata_pg.py); the
-# lowercase-only keys below are additional v3 Query API spec discriminators
-# (HyperQueryV3Response.toV3SpecType) that have no capitalized counterpart.
-DATACLOUD_TYPE_TO_DBAPI = {
-    "Varchar": STRING,
-    "Numeric": NUMBER,
-    "Timestamp": DATETIME,
-    "TimestampTZ": DATETIME,
-    "Boolean": NUMBER,  # Booleans are often categorized as NUMBER in DB-API
-    "Date": DATETIME,
-    "Time": DATETIME,
-    "Integer": NUMBER,
-    "BigInt": NUMBER,
-    "Float": NUMBER,
-    "Double": NUMBER,
-    "Text": STRING,
-    "bool": NUMBER,
-    "smallint": NUMBER,
-    "float4": NUMBER,
-    "float8": NUMBER,
-    "oid": NUMBER,
-    "char": STRING,
-    # No DB-API type object maps cleanly onto a time-span: Hyper intervals
-    # have no fixed month/day ratio, so convert_datacloud_value passes them
-    # through unconverted rather than coercing to timedelta/DATETIME.
-    "interval": STRING,
-    "bytea": BINARY,
+# Data Cloud type name -> type id, for column metadata that carries only a
+# name. Results read from Arrow carry the id itself (ColumnMetadata.type_oid),
+# which also tells text, varchar, char, json and geography apart. The
+# lowercase names are the ones api/models.py assigns to Arrow columns; the
+# capitalized ones are the PG metadata catalog's (_metadata_pg.py), where
+# Integer also covers smallint and TimestampTZ also covers timestamp.
+DATACLOUD_TYPE_TO_OID: Dict[str, int] = {
+    "bool": BOOL_OID,
+    "smallint": INT2_OID,
+    "integer": INT4_OID,
+    "bigint": INT8_OID,
+    "oid": OID_OID,
+    "float4": FLOAT4_OID,
+    "float8": FLOAT8_OID,
+    "numeric": NUMERIC_OID,
+    "varchar": VARCHAR_OID,
+    "char": BPCHAR_OID,
+    "text": TEXT_OID,
+    "json": JSON_OID,
+    "bytea": BYTEA_OID,
+    "date": DATE_OID,
+    "time": TIME_OID,
+    "timestamp": TIMESTAMP_OID,
+    "timestamptz": TIMESTAMPTZ_OID,
+    "interval": INTERVAL_OID,
+    "Boolean": BOOL_OID,
+    "Integer": INT4_OID,
+    "BigInt": INT8_OID,
+    "Float": FLOAT4_OID,
+    "Double": FLOAT8_OID,
+    "Numeric": NUMERIC_OID,
+    "Varchar": VARCHAR_OID,
+    "Text": TEXT_OID,
+    "Date": DATE_OID,
+    "Time": TIME_OID,
+    "Timestamp": TIMESTAMP_OID,
+    "TimestampTZ": TIMESTAMPTZ_OID,
 }
 
-
-# Case-insensitive index derived from the canonical map above. The off-core Query v3
-# API returns lowercase type names (e.g. "varchar", "timestamptz"), while the Postgres
-# metadata catalog (_metadata_pg.py) emits the canonical capitalized names. Normalizing
-# the lookup key lets both resolve to the same DB-API type object.
-_DATACLOUD_TYPE_TO_DBAPI_LOWER = {key.lower(): value for key, value in DATACLOUD_TYPE_TO_DBAPI.items()}
+# Case-insensitive index of the map above: both spellings resolve to the same id.
+_DATACLOUD_TYPE_TO_OID_LOWER = {key.lower(): value for key, value in DATACLOUD_TYPE_TO_OID.items()}
 
 
 def convert_datacloud_value(
@@ -108,9 +177,9 @@ def convert_datacloud_value(
     normalized_type = (datacloud_type or "").lower()
 
     try:
-        # Varchar/char → str. char is physically indistinguishable from
-        # varchar over Arrow (both arrive as a plain STRING column), so it
-        # reuses the same conversion.
+        # Varchar/char → str. Every Arrow string column (text, varchar, char,
+        # json) is named "varchar" here; their own ids are carried separately
+        # in ColumnMetadata.type_oid, so they all share this conversion.
         if normalized_type in ("varchar", "char"):
             return str(value)
 
@@ -151,10 +220,9 @@ def convert_datacloud_value(
         elif normalized_type == "bytea":
             return value
 
-        # json has no distinct physical Arrow type: it arrives tagged
-        # "varchar" like any other string column (see models.py's
-        # _ARROW_TYPE_TO_DATACLOUD_TYPE comment) and is returned as the raw
-        # JSON text, unparsed.
+        # json arrives as an Arrow string column, named "varchar" like any
+        # other (its type_code is still 114), and is returned as the raw JSON
+        # text, unparsed.
 
         # interval → passed through unconverted. Arrow delivers a raw
         # (months, days, nanoseconds) tuple (confirmed live), which does not
@@ -250,6 +318,11 @@ def build_description_tuple(column_metadata: dict) -> tuple:
     The description tuple format is:
     (name, type_code, display_size, internal_size, precision, scale, null_ok)
 
+    type_code is the column's type id (an int), which compares equal to its
+    DB-API type object (STRING, NUMBER, ...). It comes from "type_oid" when
+    the metadata has one, otherwise from the type name; a name with no known
+    id reports text (25), which is in STRING.
+
     Args:
         column_metadata: Column metadata from Data Cloud API response
 
@@ -262,8 +335,10 @@ def build_description_tuple(column_metadata: dict) -> tuple:
     precision = column_metadata.get("precision")
     scale = column_metadata.get("scale")
 
-    # Get DB-API type code (case-insensitive: v3 lowercase + PG-catalog capitalized)
-    type_code = _DATACLOUD_TYPE_TO_DBAPI_LOWER.get((datacloud_type or "").lower(), STRING)
+    type_code = column_metadata.get("type_oid")
+    if type_code is None:
+        # Case-insensitive: v3 lowercase + PG-catalog capitalized names.
+        type_code = _DATACLOUD_TYPE_TO_OID_LOWER.get((datacloud_type or "").lower(), TEXT_OID)
 
     # display_size and internal_size are often None in DB-API implementations
     display_size = None
