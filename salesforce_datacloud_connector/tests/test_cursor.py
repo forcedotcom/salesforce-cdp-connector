@@ -976,8 +976,10 @@ def test_fetch_df_returns_dataframe_when_pandas_present():
 
 
 def test_fetch_df_raises_clear_error_without_pandas():
-    """R6: fetch_df() raises an actionable ImportError when pandas is not installed."""
+    """R6: fetch_df() raises an actionable ImportError when pandas is not installed,
+    naming this package's distribution and its pandas extra."""
     import builtins
+    import re
     import pytest
     from unittest.mock import Mock, patch
     from salesforce_datacloud_connector.cursor import Cursor
@@ -995,7 +997,7 @@ def test_fetch_df_raises_clear_error_without_pandas():
         return real_import(name, *args, **kwargs)
 
     with patch("builtins.__import__", side_effect=_no_pandas):
-        with pytest.raises(ImportError, match=r"salesforce-datacloud\[pandas\]"):
+        with pytest.raises(ImportError, match=re.escape('pip install --pre "salesforce-datacloud-connector[pandas]"')):
             cursor.fetch_df()
 
 
