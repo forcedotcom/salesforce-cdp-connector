@@ -4,6 +4,7 @@ DB-API 2.0 Cursor implementation for Salesforce Data Cloud.
 The Cursor class executes queries and manages result retrieval.
 """
 
+import operator
 import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
@@ -17,6 +18,22 @@ from .types import build_description_tuple, convert_datacloud_value
 _LEADING_NOISE = re.compile(r"(?:\s+|/\*.*?\*/|--[^\n]*)*", re.DOTALL)
 
 
+def _check_row_count(name: str, value: Any, minimum: int) -> int:
+    """Return value as an int if it is an integer of at least minimum, else raise ProgrammingError."""
+    # bool is an int subclass, but True/False as a row count is a caller error.
+    if isinstance(value, bool):
+        raise ProgrammingError(f"{name} must be an int, got bool")
+    # operator.index accepts what range() did before this check (int, numpy integers)
+    # and rejects str, float and other non-integers.
+    try:
+        count = operator.index(value)
+    except TypeError:
+        raise ProgrammingError(f"{name} must be an int, got {type(value).__name__}") from None
+    if count < minimum:
+        raise ProgrammingError(f"{name} must be at least {minimum}, got {count}")
+    return count
+
+
 class Cursor:
     """
     DB-API 2.0 Cursor for executing queries and fetching results.
@@ -24,9 +41,6 @@ class Cursor:
     The cursor manages query execution, result pagination, and type conversion.
     Results are buffered in memory one chunk at a time to minimize memory usage.
     """
-
-    # Cursor attributes per DB-API 2.0
-    arraysize = 1  # Default number of rows to fetch with fetchmany()
 
     def __init__(self, client: DataCloudQueryClient):
         """
@@ -36,6 +50,7 @@ class Cursor:
             client: API client for executing queries
         """
         self._client = client
+        self._arraysize: int = 1  # DB-API 2.0 default
         self._query_id: Optional[str] = None
         self._metadata: List[ColumnMetadata] = []
         self._buffer: List[List[Any]] = []  # Current chunk buffer
@@ -77,6 +92,20 @@ class Cursor:
         has been executed (DB-API 2.0).
         """
         return self._rowcount
+
+    @property
+    def arraysize(self) -> int:
+        """
+        Number of rows fetchmany() returns when called without a size (DB-API 2.0).
+
+        Defaults to 1. Setting it to anything but an int of at least 1 raises
+        ProgrammingError and keeps the previous value.
+        """
+        return self._arraysize
+
+    @arraysize.setter
+    def arraysize(self, value: int) -> None:
+        self._arraysize = _check_row_count("arraysize", value, minimum=1)
 
     def _check_closed(self):
         """Raise InterfaceError if cursor is closed."""
@@ -371,19 +400,23 @@ class Cursor:
         Fetch the next set of rows from the result set.
 
         Args:
-            size: Number of rows to fetch (default: cursor.arraysize)
+            size: Number of rows to fetch (default: cursor.arraysize). 0 returns
+                an empty list without reading a row.
 
         Returns:
             List of row tuples
 
         Raises:
             InterfaceError: If no query has been executed or cursor is closed
+            ProgrammingError: If size is not an int or is negative; no rows are consumed
         """
         self._check_closed()
         self._check_query_executed()
 
         if size is None:
-            size = self.arraysize
+            size = self._arraysize
+        else:
+            size = _check_row_count("size", size, minimum=0)
 
         rows = []
         for _ in range(size):

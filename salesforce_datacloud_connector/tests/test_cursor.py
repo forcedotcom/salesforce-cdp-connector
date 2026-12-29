@@ -600,6 +600,120 @@ def test_fetchmany():
     assert rows[1] == ("David",)
 
 
+def _cursor_with_rows(count=3):
+    """A cursor whose executed query returned the rows (1,), (2,), ... (count,)."""
+    client = create_mock_client()
+    cursor = Cursor(client)
+    client.execute_query.return_value = QueryResponse(
+        data=[[n] for n in range(1, count + 1)],
+        metadata=[ColumnMetadata(name="n", type="Integer")],
+        returned_rows=count,
+        status=QueryStatus(
+            query_id="q1",
+            completion_status="ResultsProduced",
+            progress=1.0,
+            row_count=count,
+            chunk_count=1,
+        ),
+    )
+    cursor.execute("SELECT n FROM t")
+    return cursor
+
+
+class _IntegerLike:
+    """An integer type that is not an int subclass, like numpy.int64."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __index__(self):
+        return self.value
+
+
+def test_arraysize_defaults_to_one():
+    cursor = _cursor_with_rows()
+
+    assert cursor.arraysize == 1
+    assert cursor.fetchmany() == [(1,)]
+
+
+def test_fetchmany_without_a_size_uses_arraysize():
+    cursor = _cursor_with_rows()
+
+    cursor.arraysize = 2
+    assert cursor.fetchmany() == [(1,), (2,)]
+
+    cursor.arraysize = 1000  # more than remain
+    assert cursor.fetchmany() == [(3,)]
+
+
+@pytest.mark.parametrize(
+    "call", [lambda c: c.fetchmany(0), lambda c: c.fetchmany(size=0)], ids=["positional", "keyword"]
+)
+def test_fetchmany_zero_returns_no_rows_and_consumes_none(call):
+    cursor = _cursor_with_rows()
+
+    assert call(cursor) == []
+    assert cursor.fetchone() == (1,)
+
+
+def test_fetchmany_and_arraysize_accept_integer_like_values():
+    cursor = _cursor_with_rows()
+
+    assert cursor.fetchmany(_IntegerLike(2)) == [(1,), (2,)]
+
+    cursor.arraysize = _IntegerLike(1)
+    assert type(cursor.arraysize) is int
+    assert cursor.fetchmany() == [(3,)]
+
+
+@pytest.mark.parametrize(
+    "size, message",
+    [
+        (-1, "size must be at least 0, got -1"),
+        (-5, "size must be at least 0, got -5"),
+        ("3", "size must be an int, got str"),
+        (2.5, "size must be an int, got float"),
+        (3.0, "size must be an int, got float"),
+        ([], "size must be an int, got list"),
+        (True, "size must be an int, got bool"),
+        (False, "size must be an int, got bool"),
+    ],
+)
+def test_fetchmany_rejects_an_invalid_size_without_consuming_rows(size, message):
+    cursor = _cursor_with_rows()
+
+    with pytest.raises(ProgrammingError, match=message):
+        cursor.fetchmany(size)
+
+    assert cursor.fetchone() == (1,)
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        (0, "arraysize must be at least 1, got 0"),
+        (-1, "arraysize must be at least 1, got -1"),
+        ("3", "arraysize must be an int, got str"),
+        (2.5, "arraysize must be an int, got float"),
+        (3.0, "arraysize must be an int, got float"),
+        (None, "arraysize must be an int, got NoneType"),
+        ([], "arraysize must be an int, got list"),
+        (True, "arraysize must be an int, got bool"),
+        (False, "arraysize must be an int, got bool"),
+    ],
+)
+def test_setting_an_invalid_arraysize_raises_and_keeps_the_previous_value(value, message):
+    cursor = _cursor_with_rows()
+    cursor.arraysize = 2
+
+    with pytest.raises(ProgrammingError, match=message):
+        cursor.arraysize = value
+
+    assert cursor.arraysize == 2
+    assert cursor.fetchmany() == [(1,), (2,)]
+
+
 def test_fetchall():
     """Test fetchall() method."""
     client = create_mock_client()
