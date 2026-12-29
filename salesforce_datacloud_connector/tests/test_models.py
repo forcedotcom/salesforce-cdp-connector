@@ -6,8 +6,14 @@ from decimal import Decimal
 import pyarrow as pa
 import pytest
 
-from salesforce_datacloud_connector.api.models import QueryStatus, ColumnMetadata, QueryResponse
+from salesforce_datacloud_connector.api.models import (
+    _ARROW_TYPE_TO_DATACLOUD_TYPE,
+    ColumnMetadata,
+    QueryResponse,
+    QueryStatus,
+)
 from salesforce_datacloud_connector.exceptions import DataError, Error, NotSupportedError
+from salesforce_datacloud_connector.types import DATACLOUD_TYPE_TO_OID
 
 from ._arrow_fixtures import build_arrow_ipc_bytes, build_arrow_ipc_bytes_multi_batch, nanoarrow_field_for
 
@@ -217,6 +223,105 @@ def test_column_metadata_from_arrow_field_interval_month_day_nano():
     field = nanoarrow_field_for(pa.field("span", pa.month_day_nano_interval(), nullable=True))
     col = ColumnMetadata.from_arrow_field(field)
     assert col.type == "interval"
+
+
+# Field metadata as Hyper sends it (read from Hyper's Arrow output): types with
+# no Arrow type of their own carry "hyper:type", and length-bounded strings
+# carry "hyper:max_string_length".
+CHAR3 = {"hyper:type": "Char", "hyper:max_string_length": "3"}
+CHAR1 = {"hyper:type": "Char1"}
+JSON = {"hyper:type": "JSON"}
+VARCHAR5 = {"hyper:max_string_length": "5"}
+GEOGRAPHY = {"hyper:type": "Geography"}
+
+
+@pytest.mark.parametrize(
+    "arrow_type, metadata, expected_oid",
+    [
+        (pa.bool_(), None, 16),
+        (pa.int16(), None, 21),
+        (pa.int32(), None, 23),
+        (pa.int64(), None, 20),
+        (pa.uint32(), {"hyper:type": "Oid"}, 26),
+        (pa.float32(), None, 700),
+        (pa.float64(), None, 701),
+        (pa.decimal128(5, 2), None, 1700),
+        (pa.string(), None, 25),
+        (pa.large_string(), None, 25),
+        (pa.string(), VARCHAR5, 1043),
+        (pa.string(), CHAR3, 1042),
+        (pa.string(), CHAR1, 18),
+        (pa.string(), JSON, 114),
+        (pa.binary(), None, 17),
+        (pa.binary(), GEOGRAPHY, 5003),
+        (pa.date32(), None, 1082),
+        (pa.time64("us"), None, 1083),
+        (pa.timestamp("us"), None, 1114),
+        (pa.timestamp("us", tz="UTC"), None, 1184),
+        (pa.month_day_nano_interval(), None, 1186),
+    ],
+)
+def test_column_metadata_from_arrow_field_type_oid(arrow_type, metadata, expected_oid):
+    """type_oid is the id Hyper's pg_typeof() reports for the column."""
+    field = nanoarrow_field_for(pa.field("c", arrow_type, nullable=True, metadata=metadata))
+    assert ColumnMetadata.from_arrow_field(field).type_oid == expected_oid
+
+
+@pytest.mark.parametrize(
+    "element, expected_oid",
+    [
+        (pa.int32(), 1007),
+        (pa.string(), 1009),
+        (pa.field("item", pa.string(), metadata=VARCHAR5), 1015),
+        (pa.field("item", pa.string(), metadata=CHAR3), 1014),
+        (pa.field("item", pa.string(), metadata=CHAR1), 1002),
+        (pa.field("item", pa.string(), metadata=JSON), 199),
+        (pa.field("item", pa.binary(), metadata=GEOGRAPHY), 5004),
+        (pa.timestamp("us", tz="UTC"), 1185),
+    ],
+)
+def test_column_metadata_from_arrow_field_list_type_oid(element, expected_oid):
+    """An array's type_oid is the array type of its element, read from the element's metadata."""
+    field = nanoarrow_field_for(pa.field("tags", pa.list_(element), nullable=True))
+    assert ColumnMetadata.from_arrow_field(field).type_oid == expected_oid
+
+
+def test_column_metadata_from_arrow_field_large_list_type_oid():
+    field = nanoarrow_field_for(pa.field("tags", pa.large_list(pa.int64()), nullable=True))
+    assert ColumnMetadata.from_arrow_field(field).type_oid == 1016
+
+
+def test_column_metadata_from_arrow_field_nested_list_raises():
+    """Hyper has no multi-dimensional arrays, so a list of lists has no type id."""
+    field = nanoarrow_field_for(pa.field("m", pa.list_(pa.list_(pa.int32())), nullable=True))
+    with pytest.raises(NotSupportedError, match="nested list"):
+        ColumnMetadata.from_arrow_field(field)
+
+
+def test_column_metadata_from_arrow_field_list_of_unsupported_type_raises():
+    field = nanoarrow_field_for(pa.field("s", pa.list_(pa.struct([pa.field("x", pa.int32())])), nullable=True))
+    with pytest.raises(NotSupportedError, match="not supported"):
+        ColumnMetadata.from_arrow_field(field)
+
+
+def test_every_arrow_type_name_has_a_type_oid():
+    names = set(_ARROW_TYPE_TO_DATACLOUD_TYPE.values()) | {"timestamp", "timestamptz"}
+    assert names <= set(DATACLOUD_TYPE_TO_OID)
+
+
+def test_query_response_from_arrow_bytes_carries_type_oid():
+    raw = build_arrow_ipc_bytes(
+        [
+            pa.field("t", pa.string(), nullable=True),
+            pa.field("c", pa.string(), nullable=True, metadata=CHAR1),
+            pa.field("n", pa.int64(), nullable=True),
+        ],
+        [("a", "b", 1)],
+    )
+    response = QueryResponse.from_arrow_bytes(raw)
+
+    assert [col.type_oid for col in response.metadata] == [25, 18, 20]
+    assert response.data == [["a", "b", 1]]
 
 
 def test_query_response_from_arrow_bytes_basic_round_trip():

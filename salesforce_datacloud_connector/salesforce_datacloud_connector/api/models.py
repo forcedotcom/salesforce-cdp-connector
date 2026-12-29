@@ -11,6 +11,15 @@ from typing import Any, List, Optional, Tuple
 import nanoarrow as na
 
 from ..exceptions import DataError, NotSupportedError
+from ..types import (
+    BPCHAR_OID,
+    CHAR1_OID,
+    DATACLOUD_TYPE_TO_OID,
+    GEOGRAPHY_OID,
+    JSON_OID,
+    TEXT_OID,
+    array_type_oid,
+)
 
 
 @dataclass
@@ -88,8 +97,8 @@ class QueryStatus:
 # v3 JSON spec discriminators Query Service emits (HyperQueryV3Response.
 # toV3SpecType: bool, smallint, integer, bigint, oid, float4, float8, numeric,
 # varchar, bytea, json, date, time, timestamp, timestamptz, interval), not an
-# invented vocabulary -- so cursor.description and ColumnMetadata.type agree
-# for every query. Confirmed against a live Data Cloud org: CAST(... AS SMALLINT)/INTEGER/BIGINT/OID physically
+# invented vocabulary. cursor.description reports type ids instead (see
+# _arrow_type_oid). Confirmed against a live Data Cloud org: CAST(... AS SMALLINT)/INTEGER/BIGINT/OID physically
 # arrive as Arrow INT16/INT32/INT64/UINT32 respectively (oid is the only
 # unsigned Hyper type -- it is not a wider bigint), REAL/DOUBLE PRECISION as
 # Arrow FLOAT/DOUBLE, and INTERVAL as INTERVAL_MONTH_DAY_NANO.
@@ -101,10 +110,9 @@ class QueryStatus:
 # compiler forces to handle every ArrowType case explicitly. TIMESTAMP is
 # handled separately below, since its mapping depends on field.timezone.
 #
-# char and json are indistinguishable from varchar at the physical Arrow
-# level (both arrive as a plain STRING/LARGE_STRING column; QS does not emit
-# a distinct Arrow type for them), so a char(1)/json column reports "varchar"
-# rather than "char"/"json" -- a transport limitation, not a bug.
+# text, varchar, char and json all arrive as Arrow STRING, so they share the
+# name "varchar" and the str conversion. Hyper's field metadata still tells
+# them apart; _arrow_type_oid() reads it for cursor.description's type_code.
 _ARROW_TYPE_TO_DATACLOUD_TYPE = {
     na.Type.BOOL: "bool",
     # Hyper's narrowest signed integer type is smallint (16-bit); INT8/UINT8
@@ -207,6 +215,47 @@ def _arrow_type_to_datacloud_type(field: "na.Schema") -> Tuple[str, Optional[int
     return type_name, None, None
 
 
+# Hyper tags the Arrow fields of types that have no Arrow type of their own
+# with a "hyper:type" entry (checked against Hyper: char(n) is Char, char(1)
+# is Char1, json is JSON, geography is Geography). A length-bounded varchar(n)
+# or char(n) also carries "hyper:max_string_length".
+_HYPER_TYPE_OIDS = {
+    b"Char": BPCHAR_OID,
+    b"Char1": CHAR1_OID,
+    b"JSON": JSON_OID,
+    b"Geography": GEOGRAPHY_OID,
+}
+
+
+def _arrow_type_oid(field: "na.Schema") -> int:
+    """
+    Return the type id Hyper reports for a column (what pg_typeof() gives),
+    from the field's Arrow type and Hyper's field metadata.
+
+    Raises:
+        NotSupportedError: If the field, or a list's element, has an Arrow type
+            with no Data Cloud equivalent (see _arrow_type_to_datacloud_type).
+    """
+    if field.type in (na.Type.LIST, na.Type.LARGE_LIST):
+        # An array's id is the array type of its element. Hyper has no
+        # multi-dimensional arrays, so a list of lists has no id.
+        array_oid = array_type_oid(_arrow_type_oid(field.field(0)))
+        if array_oid is None:
+            raise NotSupportedError(f"Column {field.name!r} is a nested list, which Data Cloud does not produce")
+        return array_oid
+
+    metadata = dict(field.metadata.items())
+    hyper_type_oid = _HYPER_TYPE_OIDS.get(metadata.get(b"hyper:type"))
+    if hyper_type_oid is not None:
+        return hyper_type_oid
+
+    type_name, _, _ = _arrow_type_to_datacloud_type(field)
+    if type_name == "varchar" and b"hyper:max_string_length" not in metadata:
+        # No length: text, or an unbounded varchar, which Hyper reports as text.
+        return TEXT_OID
+    return DATACLOUD_TYPE_TO_OID[type_name]
+
+
 def _decode_signed_decimal_column(column: "na.Array", scale: int, byte_width: int) -> List[Optional[Decimal]]:
     """
     Decode a decimal128/decimal256 column with the correct sign.
@@ -243,6 +292,8 @@ class ColumnMetadata:
         nullable: Whether the column can contain NULL values
         precision: Numeric precision (for Numeric types)
         scale: Numeric scale (for Numeric types)
+        type_oid: Type id that cursor.description reports as type_code; None
+            means it is looked up from type
     """
 
     name: str
@@ -250,6 +301,7 @@ class ColumnMetadata:
     nullable: bool = True
     precision: Optional[int] = None
     scale: Optional[int] = None
+    type_oid: Optional[int] = None
 
     @classmethod
     def from_arrow_field(cls, field: "na.Schema") -> "ColumnMetadata":
@@ -269,6 +321,7 @@ class ColumnMetadata:
             nullable=field.nullable,
             precision=precision,
             scale=scale,
+            type_oid=_arrow_type_oid(field),
         )
 
 

@@ -379,15 +379,54 @@ cursor.arraysize = 1000  # default fetch size for fetchmany()
 
 ### Type mapping
 
-| Data Cloud type | Python type | Notes |
-|---|---|---|
-| Varchar | `str` | |
-| Numeric | `int`, `Decimal` | `int` when scale is 0; `Decimal` otherwise |
-| Integer, BigInt | `int` | |
-| Float, Double | `float` | |
-| Boolean | `bool` | |
-| Date | `datetime.date` | |
-| TimestampTZ | `datetime.datetime` | timezone-aware |
+In `cursor.description`, each column's `type_code` is the numeric id of its
+type, the same id `pg_typeof()` returns in SQL. For the types Data Cloud
+shares with PostgreSQL these are PostgreSQL's ids, so code written against
+psycopg sees the same numbers. To test for a kind of type, compare the
+`type_code` with a DB-API type object:
+
+```python
+import salesforce_datacloud_connector as sfdc
+
+cursor.execute("SELECT 1::bigint AS n, 'a'::text AS s")
+for name, type_code, *_ in cursor.description:
+    print(name, type_code, type_code == sfdc.NUMBER)
+# n 20 True
+# s 25 False
+```
+
+| SQL type | `type_code` | Array `type_code` | Type object | Python type |
+|---|---|---|---|---|
+| `boolean` | 16 | 1000 | none | `bool` |
+| `smallint` | 21 | 1005 | `NUMBER` | `int` |
+| `integer` | 23 | 1007 | `NUMBER` | `int` |
+| `bigint` | 20 | 1016 | `NUMBER` | `int` |
+| `real` | 700 | 1021 | `NUMBER` | `float` |
+| `double precision` | 701 | 1022 | `NUMBER` | `float` |
+| `numeric(p, s)` | 1700 | 1231 | `NUMBER` | `decimal.Decimal`, whatever the scale |
+| `text`, `varchar` with no length | 25 | 1009 | `STRING` | `str` |
+| `varchar(n)` | 1043 | 1015 | `STRING` | `str` |
+| `char(n)`, n > 1 | 1042 | 1014 | `STRING` | `str`, padded to n |
+| `char(1)` | 18 | 1002 | `STRING` | `str` |
+| `json` | 114 | 199 | none | `str`, the JSON text unparsed |
+| `bytea` | 17 | 1001 | `BINARY` | `bytes` |
+| `geography` | 5003 | 5004 | none | `bytes` |
+| `date` | 1082 | 1182 | `DATETIME` | `datetime.date` |
+| `time` | 1083 | 1183 | `DATETIME` | `datetime.time` |
+| `timestamp` | 1114 | 1115 | `DATETIME` | `datetime.datetime`, naive |
+| `timestamptz` | 1184 | 1185 | `DATETIME` | `datetime.datetime`, in UTC |
+| `interval` | 1186 | 1187 | `DATETIME` | `tuple` of `(months, days, nanoseconds)` |
+| `oid` | 26 | 1028 | `ROWID` | `int` |
+
+- An array column comes back as a `list` of its element's Python type. No
+  type object matches an array id.
+- Arrays of `numeric` are not supported yet: reading one raises
+  `NotSupportedError`.
+- Three ids differ from PostgreSQL's: `char(1)` is 18 (PostgreSQL reports
+  1042), `varchar` with no length is 25 like `text` (PostgreSQL reports
+  1043), and `geography` (5003) has no PostgreSQL equivalent.
+- A bare `NULL` with no type, as in `SELECT NULL`, reports 25.
+- `type_code` is an `int` and never equals a type name such as `"VARCHAR"`.
 
 ## API reference
 
@@ -430,7 +469,11 @@ This connector follows
 
 #### Cursor attributes
 
-- `description` — column metadata.
+- `description` — one tuple per result column:
+  `(name, type_code, display_size, internal_size, precision, scale, null_ok)`.
+  `type_code` is the column's type id (see [Type mapping](#type-mapping)).
+  `precision` and `scale` are set for `numeric` columns; `display_size` and
+  `internal_size` are always `None`.
 - `rowcount` — total rows in the result set, reported by the server after
   `execute()` (`-1` before any query is executed).
 - `arraysize` — default fetch size for `fetchmany()`.

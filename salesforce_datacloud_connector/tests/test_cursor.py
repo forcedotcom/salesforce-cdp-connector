@@ -9,6 +9,7 @@ import threading
 
 import pytest
 
+import salesforce_datacloud_connector as sfdc
 from salesforce_datacloud_connector.api.client import DataCloudQueryClient
 from salesforce_datacloud_connector.api.models import ColumnMetadata, QueryResponse, QueryStatus
 from salesforce_datacloud_connector.cursor import Cursor
@@ -297,6 +298,39 @@ def test_execute_sync_query():
     assert len(cursor.description) == 2
     assert cursor.description[0][0] == "name"  # Column name
     assert cursor.description[1][0] == "age"
+
+
+def test_description_type_code_is_the_column_type_id():
+    """type_code is the column's type id (as from Arrow, or looked up from the
+    name) and compares equal to its DB-API type object."""
+    client = create_mock_client()
+    cursor = Cursor(client)
+    client.execute_query.return_value = QueryResponse(
+        data=[["a", "{}", 1, 7]],
+        metadata=[
+            ColumnMetadata(name="label", type="varchar", type_oid=25),
+            ColumnMetadata(name="doc", type="varchar", type_oid=114),
+            ColumnMetadata(name="n", type="bigint"),
+            ColumnMetadata(name="id", type="oid"),
+        ],
+        returned_rows=1,
+        status=QueryStatus(
+            query_id="q1",
+            completion_status="ResultsProduced",
+            progress=1.0,
+            row_count=1,
+            chunk_count=1,
+        ),
+    )
+
+    cursor.execute("SELECT 1")
+
+    type_codes = [d[1] for d in cursor.description]
+    assert type_codes == [25, 114, 20, 26]
+    assert type_codes[0] == sfdc.STRING
+    assert type_codes[1] != sfdc.STRING
+    assert type_codes[2] == sfdc.NUMBER
+    assert type_codes[3] == sfdc.ROWID
 
 
 def test_execute_async_query():

@@ -11,12 +11,18 @@ from decimal import Decimal
 import pytest
 
 from salesforce_datacloud_connector.types import (
+    BINARY,
     DATETIME,
     NUMBER,
+    ROWID,
     STRING,
+    DBAPITypeObject,
+    array_type_oid,
     build_description_tuple,
     convert_datacloud_value,
 )
+
+GROUPS = (STRING, BINARY, NUMBER, DATETIME, ROWID)
 
 
 class TestConvertLowercaseV3Types:
@@ -191,42 +197,73 @@ class TestConvertEdgeCases:
 
 
 class TestBuildDescriptionTuple:
-    """type_code lookup must be case-insensitive for both wire shapes."""
+    """type_code is the column's type id; the name lookup is case-insensitive for both wire shapes."""
 
     def test_lowercase_numeric_maps_to_number(self):
         desc = build_description_tuple({"name": "age", "type": "numeric", "scale": 0})
         assert desc[0] == "age"
+        assert desc[1] == 1700
         assert desc[1] == NUMBER
+
+    def test_type_code_is_a_plain_int(self):
+        assert type(build_description_tuple({"name": "n", "type": "integer"})[1]) is int
 
     def test_lowercase_timestamptz_maps_to_datetime(self):
         desc = build_description_tuple({"name": "created", "type": "timestamptz"})
+        assert desc[1] == 1184
         assert desc[1] == DATETIME
 
     def test_lowercase_varchar_maps_to_string(self):
         desc = build_description_tuple({"name": "label", "type": "varchar"})
+        assert desc[1] == 1043
         assert desc[1] == STRING
 
     def test_lowercase_time_maps_to_datetime(self):
         desc = build_description_tuple({"name": "start", "type": "time"})
+        assert desc[1] == 1083
         assert desc[1] == DATETIME
 
     def test_capitalized_numeric_still_maps_to_number(self):
         desc = build_description_tuple({"name": "age", "type": "Numeric", "scale": 0})
+        assert desc[1] == 1700
         assert desc[1] == NUMBER
 
-    def test_unknown_type_defaults_to_string(self):
+    def test_unknown_type_name_reports_text(self):
         desc = build_description_tuple({"name": "mystery", "type": "geography"})
+        assert desc[1] == 25
         assert desc[1] == STRING
 
     def test_bytea_maps_to_binary(self):
-        from salesforce_datacloud_connector.types import BINARY
-
         desc = build_description_tuple({"name": "payload", "type": "bytea"})
+        assert desc[1] == 17
         assert desc[1] == BINARY
 
-    def test_smallint_and_oid_map_to_number(self):
-        assert build_description_tuple({"name": "n", "type": "smallint"})[1] == NUMBER
-        assert build_description_tuple({"name": "n", "type": "oid"})[1] == NUMBER
+    def test_smallint_maps_to_number(self):
+        desc = build_description_tuple({"name": "n", "type": "smallint"})
+        assert desc[1] == 21
+        assert desc[1] == NUMBER
+
+    def test_oid_maps_to_rowid_not_number(self):
+        desc = build_description_tuple({"name": "n", "type": "oid"})
+        assert desc[1] == 26
+        assert desc[1] == ROWID
+        assert desc[1] != NUMBER
+
+    def test_interval_maps_to_datetime(self):
+        desc = build_description_tuple({"name": "span", "type": "interval"})
+        assert desc[1] == 1186
+        assert desc[1] == DATETIME
+
+    def test_bool_has_its_own_code_and_no_group(self):
+        desc = build_description_tuple({"name": "flag", "type": "bool"})
+        assert desc[1] == 16
+        assert all(desc[1] != group for group in GROUPS)
+
+    def test_type_oid_takes_precedence_over_name(self):
+        # json is named "varchar" (it arrives as an Arrow string) but keeps its own id.
+        desc = build_description_tuple({"name": "doc", "type": "varchar", "type_oid": 114})
+        assert desc[1] == 114
+        assert desc[1] != STRING
 
     def test_nullable_and_precision_passthrough(self):
         desc = build_description_tuple(
@@ -236,6 +273,61 @@ class TestBuildDescriptionTuple:
         assert desc[4] == 18
         assert desc[5] == 2
         assert desc[6] is False
+
+
+class TestDBAPITypeObject:
+    def test_compares_equal_to_its_ids_from_either_side(self):
+        assert NUMBER == 23
+        assert 23 == NUMBER
+        assert 23 != STRING
+        assert STRING != 23
+
+    def test_membership_in_a_tuple_of_groups(self):
+        assert 1043 in (STRING, BINARY)
+        assert 1043 not in (NUMBER, BINARY)
+
+    def test_does_not_compare_equal_to_type_names(self):
+        # type_code used to be a name; names no longer match any group.
+        assert STRING != "VARCHAR"
+        assert "VARCHAR" != STRING
+        assert NUMBER != "NUMERIC"
+
+    def test_type_objects_compare_by_their_ids(self):
+        assert DBAPITypeObject("A", (1, 2)) == DBAPITypeObject("B", (2, 1))
+        assert hash(DBAPITypeObject("A", (1, 2))) == hash(DBAPITypeObject("B", (2, 1)))
+        assert STRING != NUMBER
+
+    def test_repr_names_the_group_and_its_ids(self):
+        assert repr(ROWID) == "DBAPITypeObject('ROWID', (26,))"
+
+    def test_groups_do_not_overlap(self):
+        for i, a in enumerate(GROUPS):
+            for b in GROUPS[i + 1 :]:
+                assert not a.values & b.values
+
+    @pytest.mark.parametrize("oid", [16, 114, 5003])
+    def test_bool_json_and_geography_are_in_no_group(self, oid):
+        assert all(oid != group for group in GROUPS)
+
+    def test_char1_id_is_a_string(self):
+        assert 18 == STRING
+
+
+class TestArrayTypeOid:
+    @pytest.mark.parametrize(
+        "element_oid, expected",
+        [(16, 1000), (23, 1007), (25, 1009), (18, 1002), (1042, 1014), (1700, 1231), (5003, 5004)],
+    )
+    def test_maps_element_id_to_array_id(self, element_oid, expected):
+        assert array_type_oid(element_oid) == expected
+
+    def test_array_of_an_array_has_no_id(self):
+        assert array_type_oid(1007) is None
+
+    def test_array_ids_are_in_no_group(self):
+        for group in GROUPS:
+            for element_oid in group.values:
+                assert array_type_oid(element_oid) != group
 
 
 def test_convert_array_value_passes_through():
