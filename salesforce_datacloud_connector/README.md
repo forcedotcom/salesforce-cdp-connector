@@ -372,10 +372,19 @@ idempotent calls (token requests, status polls, row fetches) are retried.
 
 ### Cursor array size
 
+`fetchmany()` without a size returns up to `cursor.arraysize` rows. The default
+is 1, as in DB-API 2.0, so raise it to fetch in batches:
+
 ```python
 cursor = conn.cursor()
-cursor.arraysize = 1000  # default fetch size for fetchmany()
+cursor.arraysize = 1000  # rows per fetchmany() call; the default is 1
+rows = cursor.fetchmany()
 ```
+
+`arraysize` must be an int of at least 1, and `fetchmany(size)` takes an int of
+0 or more (`fetchmany(0)` returns `[]`). Anything else, including negative
+numbers, floats and `bool`, raises `ProgrammingError`: a rejected `arraysize`
+keeps its previous value, and a rejected `fetchmany()` call consumes no rows.
 
 ### Type mapping
 
@@ -413,7 +422,7 @@ This connector follows
 - `executemany(operation, seq_of_parameters)` — execute the same query
   multiple times.
 - `fetchone()` — fetch the next row.
-- `fetchmany(size=cursor.arraysize)` — fetch up to `size` rows.
+- `fetchmany(size=cursor.arraysize)` — fetch up to `size` rows (`size` ≥ 0).
 - `fetchall()` — fetch all remaining rows.
 - `close()` — close the cursor.
 - `cancel()` — cancel a running query (extension). Safe to call from another
@@ -433,7 +442,8 @@ This connector follows
 - `description` — column metadata.
 - `rowcount` — total rows in the result set, reported by the server after
   `execute()` (`-1` before any query is executed).
-- `arraysize` — default fetch size for `fetchmany()`.
+- `arraysize` — rows `fetchmany()` returns when no size is given (default 1,
+  must be ≥ 1).
 
 ### Exception hierarchy
 
